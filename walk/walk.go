@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"golang.org/x/text/unicode/norm"
+	"github.com/phamviet86/public-foldgrep/foldmatch"
 )
 
 // Options selects files. The zero value skips hidden files and files that Git
@@ -35,7 +35,7 @@ func Walk(root string, opt Options, file func(name string), fail func(error)) {
 	for _, g := range opt.Globs {
 		// Globs and names are compared in NFC, so that a glob typed in one
 		// Unicode form selects names stored in another.
-		if r, ok := parseRule(norm.NFC.String(g), "", false); ok {
+		if r, ok := parseRule(foldmatch.Compose(g), "", style{}); ok {
 			w.globs = append(w.globs, r)
 			w.include = w.include || !r.negate
 		}
@@ -48,7 +48,7 @@ func Walk(root string, opt Options, file func(name string), fail func(error)) {
 
 // ValidGlob reports whether g can be used in Options.Globs.
 func ValidGlob(g string) bool {
-	_, ok := parseRule(g, "", false)
+	_, ok := parseRule(g, "", style{})
 	return ok
 }
 
@@ -84,7 +84,7 @@ func (w *walker) dir(rel string, rules []rule) {
 		for _, e := range entries {
 			if e.Name() == ".gitignore" {
 				// The full slice expression keeps siblings from sharing rules.
-				rules = append(rules[:len(rules):len(rules)], readRules(w.disk(path.Join(rel, ".gitignore")), path.Join(w.repo.prefix, rel), true, w.opt.Warn)...)
+				rules = append(rules[:len(rules):len(rules)], readRules(w.disk(path.Join(rel, ".gitignore")), path.Join(w.repo.prefix, rel), true, w.repo.style, w.opt.Warn)...)
 				break
 			}
 		}
@@ -102,13 +102,13 @@ func (w *walker) dir(rel string, rules []rule) {
 		if !w.opt.NoIgnore {
 			name := path.Join(w.repo.prefix, p)
 			if w.repo.compose {
-				name = norm.NFC.String(name)
+				name = foldmatch.Compose(name)
 			}
 			if ignored(rules, name, isDir) {
 				continue
 			}
 		}
-		if len(w.globs) > 0 && !w.selected(norm.NFC.String(p), isDir) {
+		if len(w.globs) > 0 && !w.selected(foldmatch.Compose(p), isDir) {
 			continue
 		}
 		if isDir {

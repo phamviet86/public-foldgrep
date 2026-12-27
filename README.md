@@ -106,7 +106,7 @@ The `vi` rule respells the pattern, not the text. `hòa` therefore also matches 
 | `-A NUM`, `-B NUM`, `-C NUM` | lines of context after, before, around |
 | `-l` | names of files with a match |
 | `-c` | number of matching lines; files with none are left out unless you search exactly one file or standard input |
-| `-q` | no output; stops at the first match and then exits with 0, even if an error was reported before it, as GNU grep does |
+| `-q` | no output; stops at the first match and then exits with 0, even if an error was reported before it, as GNU grep does. Named pipes and standard input are opened only when everything named before them had no match. |
 | `-H`, `--no-filename` | always or never print file names |
 | `--json` | one JSON object per line |
 | `--rank` | prints exact matches first, then each looser level; without it, files come in name order |
@@ -120,7 +120,7 @@ Hidden files, binary files (a NUL byte anywhere) and files excluded by Git are s
 
 As in ripgrep, a file that Git tracks is also skipped when it matches an ignore rule; Git itself would still list it.
 
-Ignore rules come from every `.gitignore` in the folder you search and, inside a Git work tree, from the ones above it and from `.git/info/exclude`. Patterns match bytes, as in Git: `?.txt` does not cover `é.txt`, which has two bytes before the dot. On macOS, `core.precomposeunicode` in `.git/config` is followed. The tests compare the result with `git ls-files`. An ignore file that is unreadable, or a `.gitignore` that is a symbolic link or not a regular file, gives a warning on standard error; its rules are not used and the exit status does not change. The global ignore file (`core.excludesFile`), `.ignore` and `.rgignore` are not read.
+Ignore rules come from every `.gitignore` in the folder you search and, inside a Git work tree, from the ones above it and from `.git/info/exclude`. Patterns match bytes, as in Git: `?.txt` does not cover `é.txt`, which has two bytes before the dot. `core.ignorecase` in `.git/config`, which `git init` sets on file systems that ignore case, is followed, and on macOS `core.precomposeunicode` too. These settings are not read from your global Git configuration. The tests compare the result with `git ls-files`. An ignore file that is unreadable, or a `.gitignore` that is a symbolic link or not a regular file, gives a warning on standard error; its rules are not used and the exit status does not change. The global ignore file (`core.excludesFile`), `.ignore` and `.rgignore` are not read.
 
 Files are read as UTF-8, with or without a byte order mark. Bytes that are not valid UTF-8 are kept and compared as bytes. A file that starts with a UTF-16 byte order mark is not searched; `foldgrep` says so on standard error and exits with status 2. With `-a` it is searched as bytes, which rarely finds anything.
 

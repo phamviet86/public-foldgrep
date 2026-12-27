@@ -32,6 +32,7 @@ go test ./foldmatch -run xxx -fuzz FuzzLevels -fuzztime 60s
 - Each level finds everything the stricter levels find. `FuzzLevels` and `TestAgainstReference` check this.
 - `Matcher.first` and `Matcher.anchor` only skip places that cannot match. When you change a key rule, check that both stay correct: a mistake there loses matches silently.
 - `reference_test.go` is a second, slow matcher written from the Unicode definitions and data files. Change it only when the intended behaviour changes, and never by copying from the matcher. After a change to matching, run `go test ./foldmatch -run Reference -args -reference-checks 1000000`.
+- Read Git metadata and ignore files only when they are regular files, and open named pipes only in turn (`job.late`). Opening one can wait for ever.
 - Do not use the normalizer of `golang.org/x/text` (`norm.NFD.String` and the like) on searched text: it inserts U+034F into long runs of marks. Its tables are fine.
 - When you update `golang.org/x/text`, its Unicode version can change with the Go version. Replace the data files in `foldmatch/testdata` to match, or the conformance test skips itself and the reference test fails.
 - A file that cannot be searched is reported on standard error and gives exit status 2. The one silent case is a binary file met while walking a folder.

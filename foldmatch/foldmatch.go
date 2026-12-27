@@ -189,6 +189,7 @@ func (m *Matcher) setPieces(lang *compiledLang) {
 		plain(p)
 		return
 	}
+	p = m.k.spelling(p)
 	start := 0
 	for i := 0; i < len(p); {
 		j := i
@@ -200,7 +201,7 @@ func (m *Matcher) setPieces(lang *compiledLang) {
 			continue
 		}
 		opts := piece{key(p[i:j])}
-		word := decompose(p[i:j])
+		word := string(p[i:j])
 		for _, f := range lang.variants {
 			for _, v := range f(word) {
 				if k := key([]byte(v)); k != "" && !contains(opts, k) {
@@ -257,6 +258,10 @@ func (m *Matcher) setFirst(base rune, each func(func(rune, []byte)), loose bool,
 func (m *Matcher) setFirstBytes() {
 	for _, o := range m.pieces[0] {
 		key := []byte(o)
+		if key[0] == 0xFF { // an invalid byte, see appendKey
+			m.first[key[1]] = true
+			continue
+		}
 		base := rune0(key)
 		each := func(f func(rune, []byte)) {
 			for _, r := range m.k.starts[base] {

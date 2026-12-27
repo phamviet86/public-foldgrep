@@ -22,7 +22,8 @@ type Language struct {
 	// after Replace.
 	DropAfter map[rune][]rune
 	// Variants returns the other accepted spellings of one word of the
-	// pattern (a run of letters, in NFD), or nil.
+	// pattern (a run of letters, decomposed for the level and without
+	// ignored code points), or nil.
 	Variants func(word string) []string
 }
 

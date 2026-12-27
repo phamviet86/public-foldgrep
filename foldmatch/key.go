@@ -149,10 +149,9 @@ var invisibles = []rune{0x00AD, 0x200B, 0x2060, 0xFE0E, 0xFE0F, 0xFEFF}
 // bytes are enc. The result must not be modified.
 func (k *keyer) one(r rune, enc []byte) []byte {
 	switch {
+	case r == utf8.RuneError && len(enc) == 1:
+		return []byte{0xFF, enc[0]} // as appendKey does
 	case r < 0x250 && r >= 0x80:
-		if len(enc) == 1 {
-			return enc // not UTF-8
-		}
 		return k.low[r-0x80]
 	case r >= 0x1E00 && r < 0x1F00:
 		return k.high[r-0x1E00]
@@ -236,7 +235,7 @@ func (k *keyer) append(dst, cluster []byte) []byte {
 	}
 	if !k.fold {
 		for _, r := range out {
-			dst = appendRune(dst, r)
+			dst = appendKey(dst, r)
 		}
 		return dst
 	}
@@ -260,7 +259,7 @@ func (k *keyer) append(dst, cluster []byte) []byte {
 	}
 	order(d)
 	for _, r := range d {
-		dst = appendRune(dst, r)
+		dst = appendKey(dst, r)
 	}
 	return dst
 }
@@ -292,5 +291,52 @@ func (k *keyer) foldIota(d []rune) []rune {
 		}
 	}
 	order(out)
+	return out
+}
+
+// spelling returns the pattern as language rules read it: decomposed for the
+// level and without ignored code points. It has the same key as the pattern.
+func (k *keyer) spelling(s []byte) []byte {
+	var rs []rune
+	for len(s) > 0 {
+		r, n := utf8.DecodeRune(s)
+		if r == utf8.RuneError && n == 1 {
+			r = badByte(s[0])
+		}
+		rs = append(rs, r)
+		s = s[n:]
+	}
+	decomposed := func(rs []rune, form norm.Form) []rune {
+		var out, one []rune
+		var enc [utf8.UTFMax]byte
+		for _, r := range rs {
+			one = append(one[:0], r)
+			if r >= 0 && !k.skip[r] {
+				one = appendDecomposed(one[:0], r, enc[:utf8.EncodeRune(enc[:], r)], form)
+			}
+			for _, x := range one {
+				// An ignored code point behind an invalid byte stays. Without
+				// it the bytes around it could join into a character.
+				if !k.skip[x] || len(out) > 0 && out[len(out)-1] < 0 {
+					out = append(out, x)
+				}
+			}
+		}
+		order(out)
+		return out
+	}
+	if k.fold {
+		// The order of steps in append and foldIota.
+		rs = decomposed(rs, norm.NFD)
+		for i, r := range rs {
+			if r == 0x0345 {
+				rs[i] = 'ι'
+			}
+		}
+	}
+	var out []byte
+	for _, r := range decomposed(rs, k.form) {
+		out = appendRune(out, r)
+	}
 	return out
 }

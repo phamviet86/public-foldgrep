@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -17,11 +18,25 @@ type rule struct {
 	base    string // directory the rule belongs to, "/"-separated, "" for the root
 	negate  bool
 	dirOnly bool
-	name    bool   // no slash in the pattern: compare with the last path element
-	literal string // set when the pattern has no wildcard
-	re      *regexp.Regexp
+	name    bool           // no slash in the pattern: compare with the last path element
+	literal string         // the start of the pattern, before any wildcard
+	re      *regexp.Regexp // the rest; nil when there is no wildcard
+	style
+}
 
+// style is how a pattern is compared.
+type style struct {
 	bytewise bool // match bytes, as Git does, and not characters
+	fold     bool // core.ignorecase: ignore the case of ASCII letters
+}
+
+func lowerASCII(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 'A' && r <= 'Z' {
+			r += 'a' - 'A'
+		}
+		return r
+	}, s)
 }
 
 // widen turns every byte into a code point of its own. Git matches bytes: "?"
@@ -41,20 +56,15 @@ func widen(s string) string {
 	return string(rs)
 }
 
-// parseRule reads one gitignore line. bytewise selects Git's matching of bytes
-// instead of characters. ok is false for blanks, comments and patterns that can
+// parseRule reads one gitignore line. ok is false for blanks, comments and patterns that can
 // match nothing.
-func parseRule(line, base string, bytewise bool) (r rule, ok bool) {
-	line = strings.TrimSuffix(line, "\r")
-	// Trailing spaces do not count unless a backslash protects them.
-	for strings.HasSuffix(line, " ") && !strings.HasSuffix(line, `\ `) {
-		line = line[:len(line)-1]
-	}
+func parseRule(line, base string, how style) (r rule, ok bool) {
+	line = trimSpaces(strings.TrimSuffix(line, "\r"))
 	if line == "" || line[0] == '#' {
 		return r, false
 	}
 	r.base = base
-	r.bytewise = bytewise
+	r.style = how
 	if line[0] == '!' {
 		r.negate = true
 		line = line[1:]
@@ -68,14 +78,21 @@ func parseRule(line, base string, bytewise bool) (r rule, ok bool) {
 	}
 	r.name = !strings.Contains(line, "/")
 	line = strings.TrimPrefix(line, "/")
-	if !strings.ContainsAny(line, `*?[\`) {
+	i := strings.IndexAny(line, `*?[\`)
+	if i < 0 {
 		r.literal = line
 		return r, true
 	}
-	if bytewise {
+	if !r.name {
+		// Git compares the part before the first wildcard on its own and then
+		// starts anew. So "**" is at the start of an element in "a**/b", which
+		// matches "ab" and "a/c/b".
+		r.literal, line = line[:i], line[i:]
+	}
+	if how.bytewise {
 		line = widen(line)
 	}
-	expr, ok := globRegexp(line)
+	expr, ok := globRegexp(line, how.fold)
 	if !ok {
 		return r, false
 	}
@@ -87,10 +104,26 @@ func parseRule(line, base string, bytewise bool) (r rule, ok bool) {
 	return r, true
 }
 
+// trimSpaces removes trailing spaces that no backslash protects.
+func trimSpaces(s string) string {
+	end := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == ' ' {
+			continue
+		}
+		if s[i] == '\\' {
+			i++
+		}
+		end = min(i+1, len(s))
+	}
+	return s[:end]
+}
+
 // globRegexp translates a gitignore glob. "*", "?" and "[...]" never match "/";
 // "**", or more stars, as a whole path element does. ok is false when the glob is malformed; it
-// then matches nothing, as in Git.
-func globRegexp(glob string) (expr string, ok bool) {
+// then matches nothing, as in Git. With fold, the expression is for names in
+// lower case.
+func globRegexp(glob string, fold bool) (expr string, ok bool) {
 	var sb strings.Builder
 	sb.WriteString(`(?s)\A`)
 	rs := []rune(glob)
@@ -103,10 +136,13 @@ func globRegexp(glob string) (expr string, ok bool) {
 		}
 		switch {
 		case atStart && stars >= 2 && i+stars < len(rs) && rs[i+stars] == '/':
-			sb.WriteString(`(?:[^/]+/)*`)
+			sb.WriteString(`(?:.*/)?`)
 			i += stars
+		case atStart && stars >= 2 && i+stars+1 < len(rs) && rs[i+stars] == '\\' && rs[i+stars+1] == '/':
+			sb.WriteString(`.*`)
+			i += stars - 1
 		case atStart && stars >= 2 && i+stars == len(rs):
-			sb.WriteString(`.+`)
+			sb.WriteString(`.*`)
 			i += stars - 1
 		case stars > 0:
 			sb.WriteString(`[^/]*`)
@@ -120,14 +156,18 @@ func globRegexp(glob string) (expr string, ok bool) {
 			}
 			sb.WriteString(regexp.QuoteMeta(string(rs[i])))
 		case c == '[':
-			class, end, ok := globClass(rs, i)
+			class, end, ok := globClass(rs, i, fold)
 			if !ok {
 				return "", false
 			}
 			sb.WriteString(class)
 			i = end
 		default:
-			sb.WriteString(regexp.QuoteMeta(string(c)))
+			if fold {
+				sb.WriteString(regexp.QuoteMeta(lowerASCII(string(c))))
+			} else {
+				sb.WriteString(regexp.QuoteMeta(string(c)))
+			}
 		}
 	}
 	sb.WriteString(`\z`)
@@ -135,8 +175,10 @@ func globRegexp(glob string) (expr string, ok bool) {
 }
 
 // globClass translates the bracket expression at rs[i] and returns the index of
-// its closing bracket. It follows wildmatch.c in Git.
-func globClass(rs []rune, i int) (expr string, end int, ok bool) {
+// its closing bracket. With fold, ranges and [:upper:] also cover the lower case
+// of their capitals; a single capital or one behind a backslash does not, which
+// is what Git does.
+func globClass(rs []rune, i int, fold bool) (expr string, end int, ok bool) {
 	i++
 	negate := i < len(rs) && (rs[i] == '!' || rs[i] == '^')
 	if negate {
@@ -153,6 +195,12 @@ func globClass(rs []rune, i int) (expr string, end int, ok bool) {
 		}
 		if lo <= hi {
 			fmt.Fprintf(&sb, `\x{%x}-\x{%x}`, lo, hi)
+		}
+	}
+	addRange := func(lo, hi rune) {
+		add(lo, hi)
+		if a, z := max(lo, 'A'), min(hi, 'Z'); fold && a <= z {
+			add(a+'a'-'A', z+'a'-'A')
 		}
 	}
 	prev := rune(-1)
@@ -173,7 +221,7 @@ func globClass(rs []rune, i int) (expr string, end int, ok bool) {
 					return "", 0, false
 				}
 			}
-			add(prev, rs[i])
+			addRange(prev, rs[i])
 			prev = -1
 			i++
 			continue
@@ -192,7 +240,7 @@ func globClass(rs []rune, i int) (expr string, end int, ok bool) {
 				}
 				for x := rune(0); x < 128; x++ {
 					if in(x) {
-						add(x, x)
+						addRange(x, x)
 					}
 				}
 				prev = -1
@@ -271,8 +319,17 @@ func (r *rule) match(rel string, dir bool) bool {
 	if r.name {
 		rel = path.Base(rel)
 	}
+	if r.fold {
+		rel = lowerASCII(rel)
+		if len(rel) < len(r.literal) || rel[:len(r.literal)] != lowerASCII(r.literal) {
+			return false
+		}
+	} else if !strings.HasPrefix(rel, r.literal) {
+		return false
+	}
+	rel = rel[len(r.literal):]
 	if r.re == nil {
-		return rel == r.literal
+		return rel == ""
 	}
 	if r.bytewise {
 		rel = widen(rel)
@@ -295,7 +352,7 @@ func ignored(rules []rule, rel string, dir bool) bool {
 // files that the user expects to be ignored. Git does not follow a symbolic link
 // named .gitignore; inTree applies the same rule. Only regular files are opened,
 // because reading a named pipe could wait for ever.
-func readRules(file, base string, inTree bool, warn func(error)) []rule {
+func readRules(file, base string, inTree bool, how style, warn func(error)) []rule {
 	stat := os.Stat
 	if inTree {
 		stat = os.Lstat
@@ -320,7 +377,7 @@ func readRules(file, base string, inTree bool, warn func(error)) []rule {
 	}
 	var out []rule
 	for _, line := range strings.Split(strings.TrimPrefix(string(b), "\ufeff"), "\n") {
-		if r, ok := parseRule(line, base, true); ok {
+		if r, ok := parseRule(line, base, how); ok {
 			out = append(out, r)
 		}
 	}
@@ -332,6 +389,7 @@ type repo struct {
 	rules   []rule // from info/exclude and every .gitignore above the folder
 	prefix  string // path of the folder in the work tree, "" at the top
 	compose bool   // Git composes file names before it compares them
+	style   style  // how Git compares names here
 }
 
 // findRepo looks for the work tree that holds dir. Outside one, the result is
@@ -339,7 +397,7 @@ type repo struct {
 func findRepo(dir string, warn func(error)) repo {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
-		return repo{}
+		return repo{style: style{bytewise: true}}
 	}
 	if real, err := filepath.EvalSymlinks(abs); err == nil {
 		abs = real
@@ -351,18 +409,20 @@ func findRepo(dir string, warn func(error)) repo {
 		}
 		up := filepath.Dir(top)
 		if up == top {
-			return repo{}
+			return repo{style: style{bytewise: true}}
 		}
 		top = up
 	}
 	rel, err := filepath.Rel(top, abs)
 	if err != nil {
-		return repo{}
+		return repo{style: style{bytewise: true}}
 	}
-	var r repo
+	r := repo{style: style{bytewise: true}}
 	if git := gitDir(top); git != "" {
-		r.rules = readRules(filepath.Join(git, "info", "exclude"), "", false, warn)
-		r.compose = runtime.GOOS == "darwin" && precomposes(filepath.Join(git, "config"))
+		config := filepath.Join(git, "config")
+		r.style.fold = coreSetting(config, "ignorecase")
+		r.compose = runtime.GOOS == "darwin" && coreSetting(config, "precomposeunicode")
+		r.rules = readRules(filepath.Join(git, "info", "exclude"), "", false, r.style, warn)
 	}
 	r.prefix = filepath.ToSlash(rel)
 	if r.prefix == "." {
@@ -371,7 +431,7 @@ func findRepo(dir string, warn func(error)) repo {
 	}
 	base := ""
 	for _, part := range strings.Split(r.prefix, "/") {
-		r.rules = append(r.rules, readRules(filepath.Join(top, filepath.FromSlash(base), ".gitignore"), base, true, warn)...)
+		r.rules = append(r.rules, readRules(filepath.Join(top, filepath.FromSlash(base), ".gitignore"), base, true, r.style, warn)...)
 		base = path.Join(base, part)
 	}
 	return r
@@ -385,14 +445,14 @@ func gitDir(top string) string {
 		if err != nil || !st.Mode().IsRegular() {
 			return ""
 		}
-		b, err := os.ReadFile(dir)
+		b, err := readRegular(dir)
 		to, ok := strings.CutPrefix(string(b), "gitdir: ")
 		if err != nil || !ok {
 			return ""
 		}
 		dir = within(top, to)
 	}
-	if b, err := os.ReadFile(filepath.Join(dir, "commondir")); err == nil {
+	if b, err := readRegular(filepath.Join(dir, "commondir")); err == nil {
 		return within(dir, string(b))
 	}
 	return dir
@@ -406,11 +466,25 @@ func within(dir, to string) string {
 	return filepath.Join(dir, to)
 }
 
-// precomposes reads core.precomposeunicode, which "git init" sets on macOS. Git
-// then reads decomposed file names as composed ones. It has no effect on other
-// systems.
-func precomposes(config string) bool {
-	b, err := os.ReadFile(config)
+// readRegular is os.ReadFile for regular files only. Opening a named pipe could
+// wait for ever.
+func readRegular(file string) ([]byte, error) {
+	st, err := os.Stat(file)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", file)
+	}
+	return os.ReadFile(file)
+}
+
+// coreSetting reads a boolean from the [core] section of a Git configuration
+// file. "git init" stores there what the file system does: ignorecase when it
+// ignores case, and precomposeunicode on macOS, where Git then reads decomposed
+// file names as composed ones.
+func coreSetting(config, name string) bool {
+	b, err := readRegular(config)
 	if err != nil {
 		return false
 	}
@@ -418,17 +492,23 @@ func precomposes(config string) bool {
 	for _, line := range strings.Split(strings.ToLower(string(b)), "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "[") {
-			core = strings.HasPrefix(line, "[core]")
+			section, rest, _ := strings.Cut(line[1:], "]")
+			core = strings.TrimSpace(section) == "core"
+			line = rest
+		}
+		if i := strings.IndexAny(line, "#;"); i >= 0 {
+			line = line[:i]
+		}
+		key, value, has := strings.Cut(line, "=")
+		if !core || strings.TrimSpace(key) != name {
 			continue
 		}
-		name, value, has := strings.Cut(line, "=")
-		if core && strings.TrimSpace(name) == "precomposeunicode" {
-			switch strings.TrimSpace(value) {
-			case "true", "yes", "on", "1":
-				on = true
-			default:
-				on = !has
-			}
+		switch value = strings.ReplaceAll(strings.TrimSpace(value), `"`, ""); value {
+		case "true", "yes", "on":
+			on = true
+		default:
+			n, err := strconv.Atoi(value)
+			on = !has || err == nil && n != 0
 		}
 	}
 	return on

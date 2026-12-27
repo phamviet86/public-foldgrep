@@ -14,6 +14,15 @@ import (
 // Invalid bytes travel through these functions as negative numbers.
 func badByte(b byte) rune { return -1 - rune(b) }
 
+// appendKey is appendRune for keys. A key marks an invalid byte with 0xFF, which
+// never occurs in UTF-8, so that two such bytes cannot join into a character.
+func appendKey(dst []byte, r rune) []byte {
+	if r < 0 {
+		return append(dst, 0xFF, byte(-1-r))
+	}
+	return utf8.AppendRune(dst, r)
+}
+
 func appendRune(dst []byte, r rune) []byte {
 	if r < 0 {
 		return append(dst, byte(-1-r))
@@ -73,22 +82,58 @@ func order(rs []rune) {
 	}
 }
 
-// decompose returns s in NFD, for the language rules.
-func decompose(s []byte) string {
+// Compose returns s in form NFC. Unlike golang.org/x/text it follows the
+// definition for any number of marks. Bytes that are not UTF-8 are kept.
+func Compose(s string) string {
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		ascii = ascii && s[i] < utf8.RuneSelf
+	}
+	if ascii {
+		return s
+	}
 	var rs []rune
-	for len(s) > 0 {
-		r, n := utf8.DecodeRune(s)
+	for b := []byte(s); len(b) > 0; {
+		r, n := utf8.DecodeRune(b)
 		if r == utf8.RuneError && n == 1 {
-			rs = append(rs, badByte(s[0]))
+			rs = append(rs, badByte(b[0]))
 		} else {
-			rs = appendDecomposed(rs, r, s[:n], norm.NFD)
+			rs = appendDecomposed(rs, r, b[:n], norm.NFD)
 		}
-		s = s[n:]
+		b = b[n:]
 	}
 	order(rs)
-	var out []byte
+	out := rs[:0]
+	starter := -1 // index in out
+	last := uint8(0)
 	for _, r := range rs {
-		out = appendRune(out, r)
+		c := combiningClass(r)
+		// A mark is blocked by an earlier one of the same or a higher class.
+		if starter >= 0 && (len(out) == starter+1 || last != 0 && last < c) {
+			if x, ok := pair(out[starter], r); ok {
+				out[starter] = x
+				continue
+			}
+		}
+		if c == 0 {
+			starter = len(out)
+		}
+		last = c
+		out = append(out, r)
 	}
-	return string(out)
+	var b []byte
+	for _, r := range out {
+		b = appendRune(b, r)
+	}
+	return string(b)
+}
+
+// pair composes two code points, if they have a primary composite.
+func pair(a, b rune) (rune, bool) {
+	if a < 'A' && a != '<' && a != '=' && a != '>' || b < 0x300 {
+		return 0, false
+	}
+	s := norm.NFC.String(string([]rune{a, b}))
+	r, n := utf8.DecodeRuneInString(s)
+	return r, n == len(s)
 }

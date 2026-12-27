@@ -81,6 +81,13 @@ func TestGlobs(t *testing.T) {
 			check(t, list(t, root, Options{Globs: tt.globs}), tt.want)
 		})
 	}
+
+	// Equal names stay equal with more than 30 marks.
+	root = t.TempDir()
+	grave := strings.Repeat("\u0300", 40)
+	name := "a" + grave + "\u0323"
+	write(t, root, map[string]string{name: "", "b": ""})
+	check(t, list(t, root, Options{Globs: []string{"a\u0323" + grave}}), name)
 }
 
 func TestSymlinksAndErrors(t *testing.T) {
@@ -105,14 +112,14 @@ func TestAgainstGit(t *testing.T) {
 	}
 	files := map[string]string{}
 	for _, d := range []string{"", "a/", "b/", "a/b/", "a/b/c/", "build/", "x y/"} {
-		for _, f := range []string{"a", "b", "foo.txt", "foo.log", "bar.log", "a1", "[x]", "#h", "!n", "sp ", "caf\u00e9", "\u00e9.txt", "\u65e5", "-", "]", "a^b", "b\\c", "A", "{x}"} {
+		for _, f := range []string{"a", "b", "foo.txt", "foo.log", "bar.log", "a1", "[x]", "#h", "!n", "sp ", "caf\u00e9", "\u00e9.txt", "\u65e5", "-", "]", "a^b", "b\\c", "A", "{x}", "afoo.txt", "abfoo.txt"} {
 			if d+f == "a" || d+f == "b" || d+f == "a/b" {
 				continue
 			}
 			files[d+f] = ""
 		}
 	}
-	compare := func(name string, ignore map[string]string) {
+	compare := func(name string, ignore map[string]string, ignoreCase bool) {
 		root := t.TempDir()
 		write(t, root, files)
 		write(t, root, ignore)
@@ -127,6 +134,7 @@ func TestAgainstGit(t *testing.T) {
 			return string(out)
 		}
 		run("init", "-q")
+		run("config", "core.ignorecase", fmt.Sprint(ignoreCase))
 		if err := os.WriteFile(filepath.Join(root, ".git", "info", "exclude"), []byte("a1\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -138,7 +146,7 @@ func TestAgainstGit(t *testing.T) {
 		sort.Strings(want)
 		sort.Strings(got)
 		if fmt.Sprintf("%q", got) != fmt.Sprintf("%q", want) {
-			t.Errorf("%s: rules %q\ngot  %q\nwant %q", name, ignore, got, want)
+			t.Errorf("%s, ignorecase %v: rules %q\ngot  %q\nwant %q", name, ignoreCase, ignore, got, want)
 		}
 	}
 	for i, rules := range []string{
@@ -149,11 +157,15 @@ func TestAgainstGit(t *testing.T) {
 		"[[:alpha:]]\n", "[[:alnum:]_]*\n", "[[:nope:]]\n", "[[:punct:]]\n", "[[:upper:]]\n", "[z-a]\n", "[a-]\n", "[]-a]\n", "[^]]\n", "[!-~]\n", "[a\n",
 		"b\\\\c\n", "foo\\\n", "[\\]]\n", "[b-\\c]\n", "a[/]b\n", "a[!x]b\n", "a***b\n", "***\n", "a/***\n", "[[:alpha:]\n", "[[:]\n", "{x}\n", "a^b\n", "b[\\\\]c\n",
 		"[a-c]\n", "[]x]\n", "**\n", "**foo.txt\n", "a**/b\n",
+		"*.txt\n!FOO.txt\n", "\u00c9.txt\n", "[A-B]\n", "[A]\n", "[^A]\n", "\\A\n", "BUILD/\n", "Build/F*\n", "[[:lower:]]\n", "[^A-Z]\n", "[\\A-Z]1\n",
+		"*.txt\n!a**/foo.txt\n", "*\n!*/\n!a**/foo.txt\n", "*\n!*/\n!/a**\n", "*\n!*/\n!a**foo.txt\n", "*\n!*/\n!**a/foo.txt\n", "*\n!*/\n!a/b**/foo.txt\n",
+		"*\n!*/\n!a**\\/foo.txt\n", "*\n!*/\n!**\\/foo.txt\n", "a\\\\ \n", "foo.txt\\ \n",
 	} {
-		compare(fmt.Sprint("fixed ", i), map[string]string{".gitignore": rules})
+		compare(fmt.Sprint("fixed ", i), map[string]string{".gitignore": rules}, false)
+		compare(fmt.Sprint("fixed ", i), map[string]string{".gitignore": rules}, true)
 	}
 	rnd := rand.New(rand.NewSource(1))
-	parts := []string{"a", "b", "c", "*", "**", "foo.*", "*.log", "?", "build", "[ab]", "foo.txt", "??", "[!a]*", "caf??", "[\u00c0-\u00ff]*", "***"}
+	parts := []string{"a", "b", "c", "*", "**", "foo.*", "*.log", "?", "build", "[ab]", "foo.txt", "??", "[!a]*", "caf??", "[\u00c0-\u00ff]*", "***", "a**", "b**", "**b", "A", "[A-B]", "FOO.*", "Build", "[[:upper:]]*", "x**y"}
 	line := func() string {
 		s := ""
 		if rnd.Intn(3) == 0 {
@@ -174,12 +186,16 @@ func TestAgainstGit(t *testing.T) {
 		}
 		return s + "\n"
 	}
-	for i := range 120 {
+	// Most rules come behind "ignore every file", so that negations show.
+	for i := range 240 {
 		ignore := map[string]string{".gitignore": line() + line() + line()}
+		if i%4 > 0 {
+			ignore[".gitignore"] = []string{"*\n!*/\n", "*.txt\n*.log\n", "[!b]*\n!*/\n"}[i%4-1] + "!" + strings.TrimPrefix(line(), "!") + line()
+		}
 		if i%2 == 0 {
 			ignore["a/.gitignore"] = line() + line()
 		}
-		compare(fmt.Sprint("random ", i), ignore)
+		compare(fmt.Sprint("random ", i), ignore, i%3 == 0)
 	}
 }
 
@@ -240,19 +256,22 @@ func TestLinkedWorkTree(t *testing.T) {
 	check(t, list(t, filepath.Join(root, "w"), Options{}), "b.txt")
 }
 
-func TestPrecompose(t *testing.T) {
+func TestCoreSettings(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "config")
 	for body, want := range map[string]bool{
 		"[core]\n\tprecomposeUnicode = true\n":              true,
 		"[core]\n\tprecomposeunicode = false\n":             false,
 		"[core]\n\tprecomposeunicode\n":                     true,
 		"[user]\n\tprecomposeunicode = true\n[core]\nx=1\n": false,
-		"": false,
+		"[core] precomposeunicode = \"yes\" ; note\n":       true,
+		"[core \"x\"]\nprecomposeunicode = true\n":          false,
+		"[core]\nprecomposeunicode = 0\n":                   false,
+		"":                                                  false,
 	} {
 		if err := os.WriteFile(name, []byte(body), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if got := precomposes(name); got != want {
+		if got := coreSetting(name, "precomposeunicode"); got != want {
 			t.Errorf("%q: %v", body, got)
 		}
 	}
@@ -260,7 +279,7 @@ func TestPrecompose(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, map[string]string{"cafe\u0301": "", "x": ""})
 	var got []string
-	r, _ := parseRule("caf\u00e9", "", true)
+	r, _ := parseRule("caf\u00e9", "", style{bytewise: true})
 	w := &walker{root: root, repo: repo{compose: true}, file: func(p string) { got = append(got, filepath.Base(p)) }, fail: func(err error) { t.Error(err) }}
 	w.dir("", []rule{r})
 	check(t, got, "x")

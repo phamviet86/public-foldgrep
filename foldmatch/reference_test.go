@@ -313,8 +313,13 @@ func (u *ucd) spans(text, pattern string, opt Options) map[[2]int]bool {
 			forms, word = next, ""
 		}
 		inWord := false
-		for _, r := range pattern {
-			if u.extends(r) || u.ignored(r, opt) {
+		spelled := u.without([]rune(pattern), opt)
+		if opt.IgnoreCase {
+			spelled = u.foldCase(u.normalize(spelled, false)) // as in key
+		}
+		spelled = u.normalize(spelled, opt.Level >= Compat)
+		for _, r := range u.without(spelled, opt) {
+			if u.extends(r) {
 				word += string(r)
 				continue
 			}
@@ -400,6 +405,7 @@ var alphabets = []string{
 	"a \u00A0\u202F\u00AD\u200B\u2060\uFEFF\uFE0F\u200C\u200D\u0301\u0323_1",
 	"ﬁfiﬀﬆ²2½⁄1㎏ｋkｇǅǆ㋀…",
 	"hoaòàóáHÒÀuyúýqtn ",
+	"hoòàuúýqy\u200B\u200D\u0300\u0301ｈｏａ",
 	"\n a-_",
 }
 

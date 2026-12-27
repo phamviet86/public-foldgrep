@@ -9,7 +9,6 @@ import (
 	"os"
 	"runtime"
 	"sort"
-	"sync"
 	"time"
 
 	"github.com/phamviet86/public-foldgrep/foldmatch"
@@ -74,6 +73,34 @@ type job struct {
 	name  string
 	named bool
 	done  chan result
+
+	// late, when set, produces the result instead of a worker. It runs only
+	// when the results before it are printed.
+	late func() result
+}
+
+func (s *searcher) standardInput(stdin *os.File, stderr io.Writer) result {
+	var hint *time.Timer
+	if len(s.paths) == 0 {
+		// A caller that leaves a pipe open without writing to it would
+		// otherwise wait for ever without knowing why.
+		hint = time.AfterFunc(2*time.Second, func() {
+			fmt.Fprintln(stderr, "foldgrep: waiting for standard input; give a path, such as '.', to search files")
+		})
+	}
+	var buf []byte
+	err := readAll(stdin, &buf)
+	if hint != nil {
+		hint.Stop()
+	}
+	r := s.data(stdinName, buf)
+	if err != nil {
+		r = result{err: err}
+	}
+	if r.err != nil {
+		r.err = fmt.Errorf("%s: %w", stdinName, r.err)
+	}
+	return r
 }
 
 // search reads the files in parallel and prints the results in walk order.
@@ -105,55 +132,40 @@ func (s *searcher) search(roots []string, stdin *os.File, stdout, stderr io.Writ
 		defer close(work)
 		for _, root := range roots {
 			if root == "-" {
-				var buf []byte
-				var hint *time.Timer
-				if len(s.paths) == 0 {
-					// A caller that leaves a pipe open without writing to it
-					// would otherwise wait for ever without knowing why.
-					hint = time.AfterFunc(2*time.Second, func() {
-						fmt.Fprintln(stderr, "foldgrep: waiting for standard input; give a path, such as '.', to search files")
-					})
-				}
-				err := readAll(stdin, &buf)
-				if hint != nil {
-					hint.Stop()
-				}
-				r := s.data(stdinName, buf)
-				if err != nil {
-					r = result{err: err}
-				}
-				if r.err != nil {
-					r.err = fmt.Errorf("%s: %w", stdinName, r.err)
-				}
-				send(finished(r), false)
+				send(&job{late: func() result { return s.standardInput(stdin, stderr) }}, false)
 				continue
 			}
 			st, err := os.Stat(orDot(root))
 			switch {
 			case err != nil:
 				send(finished(result{err: err}), false)
+			case !st.IsDir() && !st.Mode().IsRegular():
+				// Opening a named pipe can wait for ever, and reading it takes
+				// the data away from others. Do that only if the search gets
+				// this far.
+				send(&job{late: func() result {
+					var buf []byte
+					return s.file(root, true, &buf)
+				}}, false)
 			case !st.IsDir():
-				send(&job{root, true, make(chan result, 1)}, true)
+				send(&job{name: root, named: true, done: make(chan result, 1)}, true)
 			default:
 				walk.Walk(root, walk.Options{Hidden: s.hidden, NoIgnore: s.noIgnore, Globs: s.globs,
 					Warn: func(err error) { send(finished(result{err: err, warning: true}), false) }},
-					func(name string) { send(&job{name, false, make(chan result, 1)}, true) },
+					func(name string) { send(&job{name: name, done: make(chan result, 1)}, true) },
 					func(err error) { send(finished(result{err: err}), false) })
 			}
 		}
 	}()
-	var wg sync.WaitGroup
 	for range workers {
-		wg.Add(1)
 		go func() {
-			defer wg.Done()
 			var buf []byte
 			for j := range work {
 				j.done <- s.file(j.name, j.named, &buf)
 			}
 		}()
 	}
-	defer wg.Wait()
+	// An early return does not wait for the goroutines: the result is known.
 	defer close(stop)
 
 	out := bufio.NewWriterSize(stdout, 64<<10)
@@ -161,7 +173,13 @@ func (s *searcher) search(roots []string, stdin *os.File, stdout, stderr io.Writ
 	failed, printed := false, false
 	var ranked []chunk
 	for j := range order {
-		r := <-j.done
+		var r result
+		if j.late != nil {
+			out.Flush() // it may take long, so show what there is
+			r = j.late()
+		} else {
+			r = <-j.done
+		}
 		if r.err != nil {
 			out.Flush()
 			if r.warning {
