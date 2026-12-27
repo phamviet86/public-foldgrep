@@ -1,0 +1,178 @@
+package walk
+
+import (
+	"fmt"
+	"math/rand"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+)
+
+func write(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for name, body := range files {
+		p := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func list(t *testing.T, root string, opt Options) []string {
+	t.Helper()
+	var out []string
+	Walk(root, opt, func(p string) {
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, filepath.ToSlash(rel))
+	}, func(err error) { t.Error(err) })
+	return out
+}
+
+func check(t *testing.T, got []string, want string) {
+	t.Helper()
+	if g := strings.Join(got, " "); g != want {
+		t.Errorf("got  %s\nwant %s", g, want)
+	}
+}
+
+func TestHiddenAndIgnored(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, map[string]string{
+		"b.txt": "", "a.txt": "", ".env": "", ".config/x": "", ".git/HEAD": "",
+		"build/out.txt": "", "sub/c.log": "", "sub/keep.log": "", "sub/d.txt": "",
+		".gitignore": "/build/\n*.log\n", "sub/.gitignore": "!keep.log\n",
+	})
+	check(t, list(t, root, Options{}), "a.txt b.txt sub/d.txt sub/keep.log")
+	check(t, list(t, root, Options{NoIgnore: true}), "a.txt b.txt build/out.txt sub/c.log sub/d.txt sub/keep.log")
+	check(t, list(t, root, Options{Hidden: true}), ".config/x .env .gitignore a.txt b.txt sub/.gitignore sub/d.txt sub/keep.log")
+	// Rules above the searched directory apply inside a work tree.
+	check(t, list(t, filepath.Join(root, "sub"), Options{}), "d.txt keep.log")
+}
+
+func TestGlobs(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, map[string]string{
+		"a.md": "", "a.txt": "", "docs/b.md": "", "docs/c.txt": "", "docs/old/d.md": "",
+		"cafe\u0301.md": "", "caf\u00e9.txt": "",
+	})
+	for _, tt := range []struct {
+		globs []string
+		want  string
+	}{
+		{[]string{"*.md"}, "a.md cafe\u0301.md docs/b.md docs/old/d.md"},
+		{[]string{"!*.md"}, "a.txt caf\u00e9.txt docs/c.txt"},
+		{[]string{"docs/"}, "docs/b.md docs/c.txt docs/old/d.md"},
+		{[]string{"docs/**/*.md"}, "docs/b.md docs/old/d.md"},
+		{[]string{"*.md", "!old/"}, "a.md cafe\u0301.md docs/b.md"},
+		{[]string{"caf\u00e9.*"}, "cafe\u0301.md caf\u00e9.txt"},
+		{[]string{"cafe\u0301.*"}, "cafe\u0301.md caf\u00e9.txt"},
+		{[]string{"caf?.md"}, "cafe\u0301.md"},
+	} {
+		t.Run(strings.Join(tt.globs, " "), func(t *testing.T) {
+			check(t, list(t, root, Options{Globs: tt.globs}), tt.want)
+		})
+	}
+}
+
+func TestSymlinksAndErrors(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, map[string]string{"a/x": ""})
+	if err := os.Symlink(root, filepath.Join(root, "a", "loop")); err != nil {
+		t.Skip(err)
+	}
+	check(t, list(t, root, Options{}), "a/x")
+	failed := 0
+	Walk(filepath.Join(root, "missing"), Options{}, func(string) {}, func(error) { failed++ })
+	if failed != 1 {
+		t.Errorf("%d errors for a missing directory", failed)
+	}
+}
+
+// TestAgainstGit compares with Git itself, on fixed and on random rules.
+func TestAgainstGit(t *testing.T) {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not found")
+	}
+	files := map[string]string{}
+	for _, d := range []string{"", "a/", "b/", "a/b/", "a/b/c/", "build/", "x y/"} {
+		for _, f := range []string{"a", "b", "foo.txt", "foo.log", "bar.log", "a1", "[x]", "#h", "!n", "sp ", "caf\u00e9"} {
+			if d+f == "a" || d+f == "b" || d+f == "a/b" {
+				continue
+			}
+			files[d+f] = ""
+		}
+	}
+	compare := func(name string, ignore map[string]string) {
+		root := t.TempDir()
+		write(t, root, files)
+		write(t, root, ignore)
+		run := func(args ...string) string {
+			cmd := exec.Command(git, args...)
+			cmd.Dir = root
+			cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_SYSTEM="+os.DevNull)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("git %v: %v", args, err)
+			}
+			return string(out)
+		}
+		run("init", "-q")
+		var want []string
+		if out := run("ls-files", "-z", "--others", "--exclude-standard"); out != "" {
+			want = strings.Split(strings.TrimSuffix(out, "\x00"), "\x00")
+		}
+		got := list(t, root, Options{Hidden: true})
+		sort.Strings(want)
+		sort.Strings(got)
+		if fmt.Sprintf("%q", got) != fmt.Sprintf("%q", want) {
+			t.Errorf("%s: rules %q\ngot  %q\nwant %q", name, ignore, got, want)
+		}
+	}
+	for i, rules := range []string{
+		"*.log\n!bar.log\n", "/foo.txt\n", "a/\n", "a/b\n", "/a/*\n!/a/b\n", "**/c\n", "a/**\n", "a/**/foo.log\n",
+		"\\#h\n\\!n\n", "sp\\ \n", "sp   \n", "[ab]\n", "[!a]\n", "\\[x\\]\n", "a?\n", "# comment\n\n*.txt\r\n",
+		"build\n!build/foo.txt\n", "build/*\n!build/foo.txt\n", "caf\u00e9\n", "x y/\n", "[\n", "f*o.*\n", "*\n!*/\n!foo.txt\n", "/*\n!/a\n", "a//b\n", "!\n", "/\n",
+		"[a-c]\n", "[]x]\n", "**\n", "**foo.txt\n", "a**/b\n",
+	} {
+		compare(fmt.Sprint("fixed ", i), map[string]string{".gitignore": rules})
+	}
+	rnd := rand.New(rand.NewSource(1))
+	parts := []string{"a", "b", "c", "*", "**", "foo.*", "*.log", "?", "build", "[ab]", "foo.txt"}
+	line := func() string {
+		s := ""
+		if rnd.Intn(3) == 0 {
+			s = "!"
+		}
+		if rnd.Intn(4) == 0 {
+			s += "/"
+		}
+		n := 1 + rnd.Intn(3)
+		for i := range n {
+			if i > 0 {
+				s += "/"
+			}
+			s += parts[rnd.Intn(len(parts))]
+		}
+		if rnd.Intn(4) == 0 {
+			s += "/"
+		}
+		return s + "\n"
+	}
+	for i := range 60 {
+		ignore := map[string]string{".gitignore": line() + line() + line()}
+		if i%2 == 0 {
+			ignore["a/.gitignore"] = line() + line()
+		}
+		compare(fmt.Sprint("random ", i), ignore)
+	}
+}
