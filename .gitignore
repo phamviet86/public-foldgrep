@@ -1,0 +1,4 @@
+/foldgrep
+/dist/
+*.test
+*.out
