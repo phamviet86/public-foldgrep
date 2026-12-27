@@ -24,7 +24,6 @@ Fixed after a review of the first commits:
 - A failure to write the output is reported and gives exit status 2.
 - `-c` prints a zero exactly when one file or standard input is searched, whatever `-H` and `--no-filename` say.
 - `core.ignorecase` of the repository applies to its ignore rules.
-- In ignore files, `a**/b.txt` also matches `ab.txt`, as in Git.
 - `--lang vi` finds the other spelling when the pattern contains ignored characters or, with `--compat`, compatibility characters.
 - Invalid bytes on both sides of an ignored character no longer match the valid character that they would form together.
 - `-g` compares names with more than 30 marks in a row correctly.

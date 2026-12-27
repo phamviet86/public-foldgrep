@@ -19,8 +19,8 @@ type rule struct {
 	negate  bool
 	dirOnly bool
 	name    bool           // no slash in the pattern: compare with the last path element
-	literal string         // the start of the pattern, before any wildcard
-	re      *regexp.Regexp // the rest; nil when there is no wildcard
+	literal string         // the pattern, when it has no wildcard
+	re      *regexp.Regexp // nil when there is no wildcard
 	style
 }
 
@@ -78,16 +78,9 @@ func parseRule(line, base string, how style) (r rule, ok bool) {
 	}
 	r.name = !strings.Contains(line, "/")
 	line = strings.TrimPrefix(line, "/")
-	i := strings.IndexAny(line, `*?[\`)
-	if i < 0 {
+	if !strings.ContainsAny(line, `*?[\`) {
 		r.literal = line
 		return r, true
-	}
-	if !r.name {
-		// Git compares the part before the first wildcard on its own and then
-		// starts anew. So "**" is at the start of an element in "a**/b", which
-		// matches "ab" and "a/c/b".
-		r.literal, line = line[:i], line[i:]
 	}
 	if how.bytewise {
 		line = widen(line)
@@ -120,7 +113,9 @@ func trimSpaces(s string) string {
 }
 
 // globRegexp translates a gitignore glob. "*", "?" and "[...]" never match "/";
-// "**", or more stars, as a whole path element does. ok is false when the glob is malformed; it
+// "**", or more stars, as a whole path element does. Next to
+// other characters they are plain stars: that is what the Git manual says and
+// Git 2.56 does, while Git 2.43 also let "a**/b" match "ab". ok is false when the glob is malformed; it
 // then matches nothing, as in Git. With fold, the expression is for names in
 // lower case.
 func globRegexp(glob string, fold bool) (expr string, ok bool) {
@@ -319,17 +314,12 @@ func (r *rule) match(rel string, dir bool) bool {
 	if r.name {
 		rel = path.Base(rel)
 	}
+	literal := r.literal
 	if r.fold {
-		rel = lowerASCII(rel)
-		if len(rel) < len(r.literal) || rel[:len(r.literal)] != lowerASCII(r.literal) {
-			return false
-		}
-	} else if !strings.HasPrefix(rel, r.literal) {
-		return false
+		rel, literal = lowerASCII(rel), lowerASCII(literal)
 	}
-	rel = rel[len(r.literal):]
 	if r.re == nil {
-		return rel == ""
+		return rel == literal
 	}
 	if r.bytewise {
 		rel = widen(rel)

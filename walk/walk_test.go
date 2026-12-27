@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -119,7 +120,18 @@ func TestAgainstGit(t *testing.T) {
 			files[d+f] = ""
 		}
 	}
+	// Older versions of Git treat "**" behind a literal start as if it began a
+	// path element. Leave such rules out there.
+	restarts := false
+	starsInside := regexp.MustCompile(`(?m)[^/*!\n]\*\*`)
 	compare := func(name string, ignore map[string]string, ignoreCase bool) {
+		if restarts {
+			for _, rules := range ignore {
+				if starsInside.MatchString(rules) {
+					return
+				}
+			}
+		}
 		root := t.TempDir()
 		write(t, root, files)
 		write(t, root, ignore)
@@ -148,6 +160,20 @@ func TestAgainstGit(t *testing.T) {
 		if fmt.Sprintf("%q", got) != fmt.Sprintf("%q", want) {
 			t.Errorf("%s, ignorecase %v: rules %q\ngot  %q\nwant %q", name, ignoreCase, ignore, got, want)
 		}
+	}
+	{
+		root := t.TempDir()
+		write(t, root, map[string]string{"afoo.txt": "", "rules": "a**/foo.txt\n"})
+		cmd := exec.Command(git, "ls-files", "--others", "--ignored", "--exclude-from=rules")
+		cmd.Dir = root
+		if out, err := exec.Command(git, "init", "-q", root).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		restarts = len(out) > 0
 	}
 	for i, rules := range []string{
 		"*.log\n!bar.log\n", "/foo.txt\n", "a/\n", "a/b\n", "/a/*\n!/a/b\n", "**/c\n", "a/**\n", "a/**/foo.log\n",
@@ -283,4 +309,19 @@ func TestCoreSettings(t *testing.T) {
 	w := &walker{root: root, repo: repo{compose: true}, file: func(p string) { got = append(got, filepath.Base(p)) }, fail: func(err error) { t.Error(err) }}
 	w.dir("", []rule{r})
 	check(t, got, "x")
+}
+
+// TestStarsInside covers the rules that TestAgainstGit leaves out with an older
+// Git. The expected names are what Git 2.56.1 lists.
+func TestStarsInside(t *testing.T) {
+	for rules, want := range map[string]string{
+		"*\n!*/\n!a**/foo.txt\n":   "a/foo.txt",
+		"*\n!*/\n!a/b**/foo.txt\n": "a/b/foo.txt",
+		"*\n!*/\n!/a**\n":          "afoo.txt",
+		"*\n!*/\n!a/**/foo.txt\n":  "a/b/c/foo.txt a/b/foo.txt a/foo.txt",
+	} {
+		root := t.TempDir()
+		write(t, root, map[string]string{"afoo.txt": "", "a/foo.txt": "", "a/b/foo.txt": "", "a/b/c/foo.txt": "", ".gitignore": rules})
+		t.Run(strings.ReplaceAll(rules, "\n", " "), func(t *testing.T) { check(t, list(t, root, Options{}), want) })
+	}
 }
