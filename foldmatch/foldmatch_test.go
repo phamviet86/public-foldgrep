@@ -391,7 +391,7 @@ func naive(text, pattern []byte) []Match {
 			return out
 		}
 		s, e := p+i, p+i+len(pattern)
-		if markAt(text, e) || markAt(text, s) && !isExtend(rune0(pattern)) {
+		if insideRune(text, s) || insideRune(text, e) || attached(text, e, nil) || attached(text, s, nil) && !isExtend(rune0(pattern)) {
 			p = s + 1
 			continue
 		}
@@ -441,7 +441,7 @@ func FuzzLevels(f *testing.F) {
 					t.Fatalf("bad match %v after %d", x, end)
 				}
 				end = x.End
-				if markAt(b, x.End) || utf8.ValidString(text) && !utf8.Valid(b[x.Start:x.End]) {
+				if attached(b, x.End, nil) || utf8.ValidString(text) && !utf8.Valid(b[x.Start:x.End]) {
 					t.Fatalf("match %v splits a character in %+q", x, text)
 				}
 				if utf8.ValidString(text) && !fold {

@@ -19,6 +19,7 @@ jobs:
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
       - run: go test -race ./...
+      - run: go test ./foldmatch -run TestAgainstReference -args -reference-checks 300000
       - run: go test ./foldmatch -run xxx -fuzz FuzzExact -fuzztime 20s
       - run: go test ./foldmatch -run xxx -fuzz FuzzLevels -fuzztime 30s
       - run: GOOS=darwin go build -o /dev/null ./cmd/foldgrep

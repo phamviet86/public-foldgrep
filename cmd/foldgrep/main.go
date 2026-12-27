@@ -32,12 +32,15 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "foldgrep: %v\nTry 'foldgrep --help'.\n", err)
 		return exitError
 	}
-	if c.help {
-		io.WriteString(stdout, usage())
-		return exitMatch
-	}
-	if c.version {
-		fmt.Fprintf(stdout, "foldgrep %s (Unicode %s)\n", version, foldmatch.UnicodeVersion)
+	if c.help || c.version {
+		text := usage()
+		if !c.help {
+			text = fmt.Sprintf("foldgrep %s (Unicode %s)\n", version, foldmatch.UnicodeVersion)
+		}
+		if _, err := io.WriteString(stdout, text); err != nil {
+			fmt.Fprintf(stderr, "foldgrep: %v\n", err)
+			return exitError
+		}
 		return exitMatch
 	}
 	m, err := foldmatch.Compile(c.pattern, c.match)
@@ -53,10 +56,10 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 			roots = []string{""}
 		}
 	}
-	s := &searcher{config: c, m: m, showName: len(roots) > 1}
+	s := &searcher{config: c, m: m, showName: len(roots) > 1, single: len(roots) == 1}
 	for _, r := range roots {
 		if st, err := os.Stat(orDot(r)); r != "-" && err == nil && st.IsDir() {
-			s.showName = true
+			s.showName, s.single = true, false
 		}
 	}
 	s.showName = (s.showName || c.withName) && !c.noName
@@ -132,7 +135,8 @@ func (s *searcher) search(roots []string, stdin *os.File, stdout, stderr io.Writ
 			case !st.IsDir():
 				send(&job{root, true, make(chan result, 1)}, true)
 			default:
-				walk.Walk(root, walk.Options{Hidden: s.hidden, NoIgnore: s.noIgnore, Globs: s.globs},
+				walk.Walk(root, walk.Options{Hidden: s.hidden, NoIgnore: s.noIgnore, Globs: s.globs,
+					Warn: func(err error) { send(finished(result{err: err, warning: true}), false) }},
 					func(name string) { send(&job{name, false, make(chan result, 1)}, true) },
 					func(err error) { send(finished(result{err: err}), false) })
 			}
@@ -153,7 +157,6 @@ func (s *searcher) search(roots []string, stdin *os.File, stdout, stderr io.Writ
 	defer close(stop)
 
 	out := bufio.NewWriterSize(stdout, 64<<10)
-	defer out.Flush()
 	status := exitNoMatch
 	failed, printed := false, false
 	var ranked []chunk
@@ -161,12 +164,17 @@ func (s *searcher) search(roots []string, stdin *os.File, stdout, stderr io.Writ
 		r := <-j.done
 		if r.err != nil {
 			out.Flush()
-			fmt.Fprintf(stderr, "foldgrep: %v\n", r.err)
-			failed = true
+			if r.warning {
+				fmt.Fprintf(stderr, "foldgrep: warning: %v\n", r.err)
+			} else {
+				fmt.Fprintf(stderr, "foldgrep: %v\n", r.err)
+				failed = true
+			}
 		}
 		if r.matched {
 			status = exitMatch
 			if s.quiet {
+				// As in grep, a match decides, whatever went wrong before.
 				return exitMatch
 			}
 		}
@@ -181,12 +189,19 @@ func (s *searcher) search(roots []string, stdin *os.File, stdout, stderr io.Writ
 			printed = true
 		}
 		for _, c := range r.chunks {
-			out.Write(c.out)
+			if _, err := out.Write(c.out); err != nil {
+				fmt.Fprintf(stderr, "foldgrep: %v\n", err)
+				return exitError
+			}
 		}
 	}
 	sort.SliceStable(ranked, func(i, j int) bool { return ranked[i].level < ranked[j].level })
 	for _, c := range ranked {
-		out.Write(c.out)
+		out.Write(c.out) // Flush below reports a failure
+	}
+	if err := out.Flush(); err != nil {
+		fmt.Fprintf(stderr, "foldgrep: %v\n", err)
+		return exitError
 	}
 	if failed {
 		return exitError

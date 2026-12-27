@@ -3,6 +3,7 @@ package foldmatch
 import (
 	"fmt"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
@@ -15,8 +16,8 @@ type keyer struct {
 	fold      bool
 	strip     bool
 	invisible bool
-	joiners   bool
 	lang      *compiledLang
+	skip      ignorable // nil when nothing is ignored
 
 	// changed holds the keys of the code points whose key is not simply their
 	// own bytes, except for Hangul syllables. low and high repeat the Latin
@@ -44,10 +45,44 @@ func keyerFor(opt Options, lang *compiledLang) *keyer {
 func newKeyer(opt Options, lang *compiledLang) *keyer {
 	k := &keyer{
 		form: norm.NFD, fold: opt.IgnoreCase, strip: opt.Level == NoAccent,
-		invisible: opt.IgnoreInvisible, joiners: opt.IgnoreJoiners, lang: lang,
+		invisible: opt.IgnoreInvisible, lang: lang,
+	}
+	if opt.IgnoreInvisible || opt.IgnoreJoiners || lang != nil && len(lang.drop) > 0 {
+		k.skip = ignorable{}
+		if opt.IgnoreInvisible {
+			for _, r := range invisibles {
+				k.skip[r] = true
+			}
+		}
+		if opt.IgnoreJoiners {
+			k.skip[0x200C], k.skip[0x200D] = true, true
+		}
+		if lang != nil {
+			for r := range lang.drop {
+				k.skip[r] = true
+			}
+		}
 	}
 	if opt.Level >= Compat {
 		k.form = norm.NFKD
+	}
+	if k.skip != nil {
+		// Presentation forms of nothing but ignored code points are ignored
+		// too, at every level, so that the levels agree on where a character
+		// ends.
+	forms:
+		for r := rune(0xFB1D); r < 0xFEFF; r++ {
+			d := norm.NFKD.Properties([]byte(string(r))).Decomposition()
+			if d == nil {
+				continue
+			}
+			for _, x := range string(d) {
+				if !k.skip[x] {
+					continue forms
+				}
+			}
+			k.skip[r] = true
+		}
 	}
 	k.changed = make(map[rune][]byte, 4096)
 	var folds map[rune]string
@@ -82,17 +117,18 @@ func newKeyer(opt Options, lang *compiledLang) *keyer {
 			add(r)
 		}
 	}
-	for _, r := range invisibles {
+	for r := range k.skip {
 		add(r)
 	}
-	add(0x200C)
-	add(0x200D)
+	add(0x00A0)
+	add(0x202F)
 	k.starts = make(map[rune][]rune)
 	for r, key := range k.changed {
-		if len(key) > 0 {
-			b := rune0(key)
-			k.starts[b] = append(k.starts[b], r)
+		if len(key) == 0 {
+			continue
 		}
+		b := rune0(key)
+		k.starts[b] = append(k.starts[b], r)
 	}
 	for i := range k.low {
 		k.low[i] = k.append(nil, utf8.AppendRune(nil, rune(0x80+i)))
@@ -103,12 +139,11 @@ func newKeyer(opt Options, lang *compiledLang) *keyer {
 	return k
 }
 
-// invisibles are the code points IgnoreInvisible acts on. The joiners U+200C
+// invisibles are the code points IgnoreInvisible removes; it also turns the
+// no-break spaces U+00A0 and U+202F into a space. The joiners U+200C
 // and U+200D are not among them, because they carry meaning in Persian, in
 // Indic scripts and in emoji.
-var invisibles = []rune{0x00A0, 0x00AD, 0x200B, 0x202F, 0x2060, 0xFE0E, 0xFE0F, 0xFEFF}
-
-func isHangulSyllable(r rune) bool { return r >= 0xAC00 && r <= 0xD7A3 }
+var invisibles = []rune{0x00AD, 0x200B, 0x2060, 0xFE0E, 0xFE0F, 0xFEFF}
 
 // one returns the key of a character made of the single code point r, whose
 // bytes are enc. The result must not be modified.
@@ -124,7 +159,7 @@ func (k *keyer) one(r rune, enc []byte) []byte {
 	case r >= 0x3400 && r <= 0x9FFF:
 		return enc
 	case isHangulSyllable(r):
-		return k.form.Append(nil, enc...)
+		return k.append(nil, enc)
 	}
 	if c, ok := k.changed[r]; ok {
 		return c
@@ -132,74 +167,130 @@ func (k *keyer) one(r rune, enc []byte) []byte {
 	return enc
 }
 
-// append appends the key of one character: a code point and its marks.
+// append appends the key of one character: a code point and its marks, with
+// any ignored code points between them.
 func (k *keyer) append(dst, cluster []byte) []byte {
-	var a, b [64]byte
-	d := k.form.Append(a[:0], cluster...)
-	if !k.strip && !k.invisible && !k.joiners && k.lang == nil {
-		return k.finish(dst, d)
+	var a, b [32]rune
+	d := a[:0]
+	for len(cluster) > 0 {
+		r, n := utf8.DecodeRune(cluster)
+		raw := cluster[:n]
+		cluster = cluster[n:]
+		switch {
+		case r == utf8.RuneError && n == 1:
+			d = append(d, badByte(raw[0]))
+			continue
+		case k.skip[r]:
+			continue
+		case k.invisible && (r == 0x00A0 || r == 0x202F):
+			d = append(d, ' ')
+			continue
+		}
+		at := len(d)
+		if k.fold {
+			d = appendDecomposed(d, r, raw, norm.NFD)
+		} else {
+			d = appendDecomposed(d, r, raw, k.form)
+		}
+		if k.skip != nil {
+			// A presentation form can decompose to ignored code points.
+			keep := d[:at]
+			for _, x := range d[at:] {
+				if !k.skip[x] {
+					keep = append(keep, x)
+				}
+			}
+			d = keep
+		}
 	}
+	order(d)
+	if k.fold {
+		d = k.foldIota(d)
+	}
+
 	out := b[:0]
 	base := rune(-1)
-	for i := 0; i < len(d); {
-		r, n := utf8.DecodeRune(d[i:])
-		raw := d[i : i+n]
-		i += n
-		if r == utf8.RuneError && n == 1 {
-			out = append(out, raw...)
-			continue
-		}
-		if k.invisible {
-			switch r {
-			case 0x00AD, 0x200B, 0x2060, 0xFEFF, 0xFE0E, 0xFE0F:
-				continue
-			case 0x00A0, 0x202F:
-				r, raw = ' ', []byte{' '}
-			}
-		}
-		if k.joiners && (r == 0x200C || r == 0x200D) {
-			continue
-		}
-		if l := k.lang; l != nil {
-			if l.drop[r] {
-				continue
-			}
-			if to, ok := l.replace[r]; ok {
+	for _, r := range d {
+		if k.lang != nil {
+			if to, ok := k.lang.replace[r]; ok {
 				r = to
-				raw = utf8.AppendRune(nil, to)
 			}
-			if l.dropAfter[base][r] {
+			if k.lang.dropAfter[base][r] {
 				continue
 			}
 		}
-		if !isExtend(r) {
+		if r < 0x300 || !unicode.Is(unicode.M, r) {
 			base = r
-		} else if k.strip && accented(base) {
+		} else if k.strip && accented(base) && removable(r) {
 			continue
 		}
 		if k.strip {
 			if s, ok := letterRules[r]; ok {
-				out = append(out, s...)
+				for _, x := range s {
+					out = append(out, x)
+				}
 				continue
 			}
 		}
-		out = append(out, raw...)
+		out = append(out, r)
 	}
-	return k.finish(dst, out)
-}
-
-// finish applies case folding as in definitions D145 and D146 of the Unicode
-// Standard, section 3.13: fold, then decompose again.
-func (k *keyer) finish(dst, d []byte) []byte {
 	if !k.fold {
-		return append(dst, d...)
+		for _, r := range out {
+			dst = appendRune(dst, r)
+		}
+		return dst
 	}
-	var a [64]byte
-	f := appendFold(a[:0], d)
-	for _, c := range f {
-		if c >= utf8.RuneSelf {
-			return append(dst, k.form.Bytes(f)...)
+	// Definitions D145 and D146 of the Unicode Standard, section 3.13: fold,
+	// then decompose again.
+	folds := fullFolds()
+	d = d[:0]
+	for _, r := range out {
+		if r < utf8.RuneSelf {
+			if r >= 'A' && r <= 'Z' {
+				r += 'a' - 'A'
+			}
+			d = append(d, r)
+		} else if f, ok := folds[r]; ok {
+			for i, x := range f {
+				d = appendDecomposed(d, x, []byte(f[i:i+utf8.RuneLen(x)]), k.form)
+			}
+		} else {
+			d = append(d, r)
 		}
 	}
-	return append(dst, f...)
+	order(d)
+	for _, r := range d {
+		dst = appendRune(dst, r)
+	}
+	return dst
+}
+
+// foldIota turns the Greek iota subscript into the letter iota, as case folding
+// does. This happens before compatibility decomposition (D146) and before marks
+// are removed, because afterwards the iota is no longer a mark. It returns d
+// decomposed and in order for k.form.
+func (k *keyer) foldIota(d []rune) []rune {
+	for i, r := range d {
+		if r == 0x0345 {
+			d[i] = 'ι'
+		}
+	}
+	if k.form != norm.NFKD {
+		return d
+	}
+	var out []rune
+	var enc [utf8.UTFMax]byte
+	for _, r := range d {
+		if r < 0xA0 {
+			out = append(out, r)
+			continue
+		}
+		for _, x := range appendDecomposed(nil, r, enc[:utf8.EncodeRune(enc[:], r)], k.form) {
+			if !k.skip[x] {
+				out = append(out, x)
+			}
+		}
+	}
+	order(out)
+	return out
 }

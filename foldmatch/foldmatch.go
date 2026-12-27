@@ -114,22 +114,33 @@ func Compile(pattern string, opt Options) (*Matcher, error) {
 			m.anchor = m.pattern
 			return m, nil
 		}
-		m.folded = appendFold(nil, m.pattern)
+		m.folded = exactFold(m.pattern)
 		m.setFirst(rune0(m.folded), func(f func(rune, []byte)) {
 			for r, s := range fullFolds() {
 				f(r, []byte(s))
 			}
-		}, false, m.folded)
+		}, true, m.folded)
+		if isExtend(rune0(m.pattern)) {
+			// The marks can stand in another order.
+			for b := 0xCC; b < 256; b++ {
+				m.first[b] = true
+			}
+		}
 		return m, nil
-	}
-	if r, _ := utf8.DecodeRuneInString(pattern); isExtend(r) {
-		return nil, ErrMark
 	}
 	lang, err := compileLangs(opt.Languages)
 	if err != nil {
 		return nil, err
 	}
 	m.k = keyerFor(opt, lang)
+	for _, r := range pattern {
+		if !m.k.skip[r] {
+			if isExtend(r) {
+				return nil, ErrMark
+			}
+			break
+		}
+	}
 	m.setPieces(lang)
 	if len(m.pieces) == 0 {
 		return nil, ErrNothing
@@ -156,7 +167,7 @@ func (m *Matcher) setPieces(lang *compiledLang) {
 	key := func(s []byte) string {
 		var out []byte
 		for i := 0; i < len(s); {
-			e := clusterEnd(s, i)
+			e := clusterEnd(s, i, m.k.skip)
 			out = m.k.append(out, s[i:e])
 			i = e
 		}
@@ -182,14 +193,14 @@ func (m *Matcher) setPieces(lang *compiledLang) {
 	for i := 0; i < len(p); {
 		j := i
 		for j < len(p) && letterAt(p, j) {
-			j = clusterEnd(p, j)
+			j = clusterEnd(p, j, m.k.skip)
 		}
 		if j == i {
-			i = clusterEnd(p, i)
+			i = clusterEnd(p, i, m.k.skip)
 			continue
 		}
 		opts := piece{key(p[i:j])}
-		word := norm.NFD.String(string(p[i:j]))
+		word := decompose(p[i:j])
 		for _, f := range lang.variants {
 			for _, v := range f(word) {
 				if k := key([]byte(v)); k != "" && !contains(opts, k) {
@@ -295,18 +306,55 @@ func (m *Matcher) setAnchor() {
 
 // Next returns the first match that starts at or after from. from must be 0, the
 // end of an earlier match or the start of a line. Text may hold many lines; no
-// match crosses a line feed.
+// match crosses a line feed. To visit many matches use a Scanner or FindAll,
+// which do not look for the same line end again and again.
 func (m *Matcher) Next(text []byte, from int) (Match, bool) {
+	return m.Scan(text).Next(from)
+}
+
+// FindAll returns every match, left to right, without overlaps.
+func (m *Matcher) FindAll(text []byte) []Match {
+	var out []Match
+	s := m.Scan(text)
+	for p := 0; ; {
+		x, ok := s.Next(p)
+		if !ok {
+			return out
+		}
+		out = append(out, x)
+		p = x.End
+	}
+}
+
+// Scanner finds the matches in one text. Use it from one goroutine.
+type Scanner struct {
+	m      *Matcher
+	text   []byte
+	anchor int // position of the next anchor, valid while not behind
+	stop   int // end of the line the anchor is on
+}
+
+// Scan returns a Scanner for text.
+func (m *Matcher) Scan(text []byte) *Scanner {
+	return &Scanner{m: m, text: text, anchor: -1, stop: -1}
+}
+
+// Next is like Matcher.Next. from must not be smaller than in the call before.
+func (s *Scanner) Next(from int) (Match, bool) {
+	m, text := s.m, s.text
 	p := from
 	for p < len(text) {
 		stop := len(text)
 		if m.anchor != nil {
-			i := bytes.Index(text[p:], m.anchor)
-			if i < 0 {
-				return Match{}, false
+			if s.anchor < p {
+				i := bytes.Index(text[p:], m.anchor)
+				if i < 0 {
+					return Match{}, false
+				}
+				s.anchor = p + i
 			}
 			if m.opt.Level <= Exact {
-				p += i
+				p = s.anchor
 				if e := p + len(m.pattern); m.boundary(text, p, e) {
 					return Match{p, e, Exact}, true
 				}
@@ -314,13 +362,16 @@ func (m *Matcher) Next(text []byte, from int) (Match, bool) {
 				continue
 			}
 			// The match, if any, is on the anchor's line.
-			if j := bytes.LastIndexByte(text[p:p+i], '\n'); j >= 0 {
-				p += j + 1
-				i -= j + 1
+			if s.stop < s.anchor {
+				if j := bytes.LastIndexByte(text[p:s.anchor], '\n'); j >= 0 {
+					p += j + 1
+				}
+				s.stop = len(text)
+				if j := bytes.IndexByte(text[s.anchor:], '\n'); j >= 0 {
+					s.stop = s.anchor + j
+				}
 			}
-			if j := bytes.IndexByte(text[p+i:], '\n'); j >= 0 {
-				stop = p + i + j
-			}
+			stop = s.stop
 		}
 		for ; p < stop; p++ {
 			if !m.first[text[p]] {
@@ -334,22 +385,14 @@ func (m *Matcher) Next(text []byte, from int) (Match, bool) {
 	return Match{}, false
 }
 
-// FindAll returns every match, left to right, without overlaps.
-func (m *Matcher) FindAll(text []byte) []Match {
-	var out []Match
-	for p := 0; ; {
-		x, ok := m.Next(text, p)
-		if !ok {
-			return out
-		}
-		out = append(out, x)
-		p = x.End
-	}
-}
-
 func (m *Matcher) matchAt(text []byte, p int) (int, bool) {
 	if m.opt.Level <= Exact {
 		return m.matchFolded(text, p)
+	}
+	// Marks belong to the character in front of them. Finding that out here
+	// keeps long runs of marks cheap.
+	if text[p] >= 0xCC && attached(text, p, m.k.skip) {
+		return 0, false
 	}
 	return m.matchPieces(text, p, 0, true)
 }
@@ -377,7 +420,16 @@ func (m *Matcher) matchKey(text []byte, p int, key string, start bool) (int, boo
 			return 0, false
 		}
 		c := text[p]
-		e := clusterEnd(text, p)
+		if m.k.skip != nil && c >= 0xC2 {
+			if r, n := utf8.DecodeRune(text[p:]); m.k.skip[r] {
+				if start {
+					return 0, false
+				}
+				p += n
+				continue
+			}
+		}
+		e := clusterEnd(text, p, m.k.skip)
 		if e == p+1 && c < utf8.RuneSelf {
 			if m.opt.IgnoreCase {
 				c = lowerASCII(c)
@@ -413,14 +465,37 @@ func (m *Matcher) matchKey(text []byte, p int, key string, start bool) (int, boo
 	return p, true
 }
 
+// matchFolded matches at Exact with IgnoreCase. It folds as exactFold does.
 func (m *Matcher) matchFolded(text []byte, p int) (int, bool) {
 	rest := m.folded
 	folds := fullFolds()
+	iotas := 0
+	take := func(s string) bool {
+		if len(s) > len(rest) || string(rest[:len(s)]) != s {
+			return false
+		}
+		rest = rest[len(s):]
+		return true
+	}
+	flush := func() bool {
+		for ; iotas > 0; iotas-- {
+			if !take("ι") {
+				return false
+			}
+		}
+		return true
+	}
 	for len(rest) > 0 {
 		if p >= len(text) {
-			return 0, false
+			break
 		}
 		if c := text[p]; c < utf8.RuneSelf {
+			if iotas > 0 {
+				if !flush() {
+					return 0, false
+				}
+				continue
+			}
 			if rest[0] != lowerASCII(c) {
 				return 0, false
 			}
@@ -429,18 +504,36 @@ func (m *Matcher) matchFolded(text []byte, p int) (int, bool) {
 			continue
 		}
 		r, n := utf8.DecodeRune(text[p:])
-		if f, ok := folds[r]; ok {
-			if len(f) > len(rest) || string(rest[:len(f)]) != f {
+		if iotas > 0 && (combiningClass(r) == 0 || r == utf8.RuneError) {
+			if !flush() {
 				return 0, false
 			}
-			rest = rest[len(f):]
-		} else {
-			if !bytes.HasPrefix(rest, text[p:p+n]) {
-				return 0, false
+			continue
+		}
+		f, folded := folds[r]
+		ok := false
+		switch {
+		case r == 0x0345:
+			iotas++
+			ok = true
+		case hasIotaSubscript(r):
+			iotas++
+			ok = take(strings.TrimSuffix(f, "ι"))
+		case folded:
+			ok = take(f)
+		default:
+			ok = bytes.HasPrefix(rest, text[p:p+n])
+			if ok {
+				rest = rest[n:]
 			}
-			rest = rest[n:]
+		}
+		if !ok {
+			return 0, false
 		}
 		p += n
+	}
+	if !flush() || len(rest) > 0 {
+		return 0, false
 	}
 	return p, true
 }
@@ -449,13 +542,17 @@ func (m *Matcher) matchFolded(text []byte, p int) (int, bool) {
 // Word, that no word character touches it. An exact pattern that itself starts
 // with a mark may start inside a character.
 func (m *Matcher) boundary(text []byte, s, e int) bool {
-	if markAt(text, e) {
+	var skip ignorable
+	if m.k != nil {
+		skip = m.k.skip
+	}
+	if insideRune(text, s) || insideRune(text, e) || attached(text, e, skip) {
 		return false
 	}
-	if markAt(text, s) && !isExtend(rune0(m.pattern)) {
+	if attached(text, s, skip) && !isExtend(rune0(m.pattern)) {
 		return false
 	}
-	return !m.opt.Word || !wordBefore(text, s) && !wordAfter(text, e)
+	return !m.opt.Word || !wordBefore(text, s, skip) && !wordAfter(text, e, skip)
 }
 
 func (m *Matcher) classify(text []byte, s, e int) Level {
@@ -463,7 +560,7 @@ func (m *Matcher) classify(text []byte, s, e int) Level {
 		return Exact
 	}
 	if m.opt.IgnoreCase {
-		if bytes.Equal(appendFold(nil, text[s:e]), appendFold(nil, m.pattern)) {
+		if bytes.Equal(exactFold(text[s:e]), exactFold(m.pattern)) {
 			return Exact
 		}
 	} else if bytes.Equal(text[s:e], m.pattern) {

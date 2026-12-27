@@ -105,7 +105,7 @@ func TestAgainstGit(t *testing.T) {
 	}
 	files := map[string]string{}
 	for _, d := range []string{"", "a/", "b/", "a/b/", "a/b/c/", "build/", "x y/"} {
-		for _, f := range []string{"a", "b", "foo.txt", "foo.log", "bar.log", "a1", "[x]", "#h", "!n", "sp ", "caf\u00e9"} {
+		for _, f := range []string{"a", "b", "foo.txt", "foo.log", "bar.log", "a1", "[x]", "#h", "!n", "sp ", "caf\u00e9", "\u00e9.txt", "\u65e5", "-", "]", "a^b", "b\\c", "A", "{x}"} {
 			if d+f == "a" || d+f == "b" || d+f == "a/b" {
 				continue
 			}
@@ -127,6 +127,9 @@ func TestAgainstGit(t *testing.T) {
 			return string(out)
 		}
 		run("init", "-q")
+		if err := os.WriteFile(filepath.Join(root, ".git", "info", "exclude"), []byte("a1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 		var want []string
 		if out := run("ls-files", "-z", "--others", "--exclude-standard"); out != "" {
 			want = strings.Split(strings.TrimSuffix(out, "\x00"), "\x00")
@@ -142,12 +145,15 @@ func TestAgainstGit(t *testing.T) {
 		"*.log\n!bar.log\n", "/foo.txt\n", "a/\n", "a/b\n", "/a/*\n!/a/b\n", "**/c\n", "a/**\n", "a/**/foo.log\n",
 		"\\#h\n\\!n\n", "sp\\ \n", "sp   \n", "[ab]\n", "[!a]\n", "\\[x\\]\n", "a?\n", "# comment\n\n*.txt\r\n",
 		"build\n!build/foo.txt\n", "build/*\n!build/foo.txt\n", "caf\u00e9\n", "x y/\n", "[\n", "f*o.*\n", "*\n!*/\n!foo.txt\n", "/*\n!/a\n", "a//b\n", "!\n", "/\n",
+		"?.txt\n", "??.txt\n", "[\u00e9].txt\n", "[\u00e9][\u00e9].txt\n", "???\n", "*\u00e9*\n", "caf[^a]*\n", "[!a][!a].txt\n", "\\\u00e9.txt\n",
+		"[[:alpha:]]\n", "[[:alnum:]_]*\n", "[[:nope:]]\n", "[[:punct:]]\n", "[[:upper:]]\n", "[z-a]\n", "[a-]\n", "[]-a]\n", "[^]]\n", "[!-~]\n", "[a\n",
+		"b\\\\c\n", "foo\\\n", "[\\]]\n", "[b-\\c]\n", "a[/]b\n", "a[!x]b\n", "a***b\n", "***\n", "a/***\n", "[[:alpha:]\n", "[[:]\n", "{x}\n", "a^b\n", "b[\\\\]c\n",
 		"[a-c]\n", "[]x]\n", "**\n", "**foo.txt\n", "a**/b\n",
 	} {
 		compare(fmt.Sprint("fixed ", i), map[string]string{".gitignore": rules})
 	}
 	rnd := rand.New(rand.NewSource(1))
-	parts := []string{"a", "b", "c", "*", "**", "foo.*", "*.log", "?", "build", "[ab]", "foo.txt"}
+	parts := []string{"a", "b", "c", "*", "**", "foo.*", "*.log", "?", "build", "[ab]", "foo.txt", "??", "[!a]*", "caf??", "[\u00c0-\u00ff]*", "***"}
 	line := func() string {
 		s := ""
 		if rnd.Intn(3) == 0 {
@@ -168,11 +174,94 @@ func TestAgainstGit(t *testing.T) {
 		}
 		return s + "\n"
 	}
-	for i := range 60 {
+	for i := range 120 {
 		ignore := map[string]string{".gitignore": line() + line() + line()}
 		if i%2 == 0 {
 			ignore["a/.gitignore"] = line() + line()
 		}
 		compare(fmt.Sprint("random ", i), ignore)
 	}
+}
+
+func TestUnusableIgnoreFiles(t *testing.T) {
+	warnings := func(root string) (names, warned []string) {
+		names = list(t, root, Options{Warn: func(err error) { warned = append(warned, err.Error()) }})
+		return names, warned
+	}
+	t.Run("symbolic link", func(t *testing.T) {
+		// Git does not follow it either.
+		root := t.TempDir()
+		write(t, root, map[string]string{"a.txt": "", "rules": "*.txt\n"})
+		if err := os.Symlink("rules", filepath.Join(root, ".gitignore")); err != nil {
+			t.Skip(err)
+		}
+		names, warned := warnings(root)
+		check(t, names, "a.txt rules")
+		if len(warned) != 1 || !strings.Contains(warned[0], "not a regular file") {
+			t.Errorf("warnings: %q", warned)
+		}
+	})
+	t.Run("unreadable", func(t *testing.T) {
+		root := t.TempDir()
+		write(t, root, map[string]string{"a.txt": "", ".gitignore": "*.txt\n"})
+		if err := os.Chmod(filepath.Join(root, ".gitignore"), 0); err != nil {
+			t.Fatal(err)
+		}
+		if f, err := os.Open(filepath.Join(root, ".gitignore")); err == nil {
+			f.Close()
+			t.Skip("this user can read every file")
+		}
+		names, warned := warnings(root)
+		check(t, names, "a.txt")
+		if len(warned) != 1 {
+			t.Errorf("warnings: %q", warned)
+		}
+	})
+	t.Run("above the folder", func(t *testing.T) {
+		root := t.TempDir()
+		write(t, root, map[string]string{"sub/a.txt": "", ".git/HEAD": "", "rules": "*.txt\n"})
+		if err := os.Symlink("rules", filepath.Join(root, ".gitignore")); err != nil {
+			t.Skip(err)
+		}
+		names, warned := warnings(filepath.Join(root, "sub"))
+		check(t, names, "a.txt")
+		if len(warned) != 1 {
+			t.Errorf("warnings: %q", warned)
+		}
+	})
+}
+
+func TestLinkedWorkTree(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, map[string]string{
+		"main/.git/info/exclude": "*.log\n", "main/.git/worktrees/w/commondir": "../..\n",
+		"w/.git": "gitdir: ../main/.git/worktrees/w\n", "w/a.log": "", "w/b.txt": "",
+	})
+	check(t, list(t, filepath.Join(root, "w"), Options{}), "b.txt")
+}
+
+func TestPrecompose(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "config")
+	for body, want := range map[string]bool{
+		"[core]\n\tprecomposeUnicode = true\n":              true,
+		"[core]\n\tprecomposeunicode = false\n":             false,
+		"[core]\n\tprecomposeunicode\n":                     true,
+		"[user]\n\tprecomposeunicode = true\n[core]\nx=1\n": false,
+		"": false,
+	} {
+		if err := os.WriteFile(name, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := precomposes(name); got != want {
+			t.Errorf("%q: %v", body, got)
+		}
+	}
+	// With the setting on, a decomposed name matches a composed rule.
+	root := t.TempDir()
+	write(t, root, map[string]string{"cafe\u0301": "", "x": ""})
+	var got []string
+	r, _ := parseRule("caf\u00e9", "", true)
+	w := &walker{root: root, repo: repo{compose: true}, file: func(p string) { got = append(got, filepath.Base(p)) }, fail: func(err error) { t.Error(err) }}
+	w.dir("", []rule{r})
+	check(t, got, "x")
 }

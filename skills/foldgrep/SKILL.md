@@ -47,6 +47,7 @@ One object per line:
 - `start` and `end` are byte offsets in the file; `end` is exclusive. `column` counts bytes in the line from 1, `column_char` counts code points.
 - `matches[].text` is the text as stored. Copy it from here when you build an edit that needs the exact original string, because your own spelling can have different bytes.
 - `level` tells how close the match is: `exact`, `equivalent` (same characters, other form), `compat` or `no-accent` (possibly another word; check it).
+- The line in `text` keeps the carriage return of a CRLF file.
 - `type` is `context` for context lines, `file` with `-l`, `count` with `-c`.
 
 ## Check the exit status

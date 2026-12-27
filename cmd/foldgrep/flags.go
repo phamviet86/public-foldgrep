@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/phamviet86/public-foldgrep/foldmatch"
+	"github.com/phamviet86/public-foldgrep/walk"
 )
 
 const version = "0.1.0"
@@ -166,6 +167,9 @@ func parseArgs(args []string) (*config, error) {
 			v, err := value()
 			if err != nil {
 				return err
+			}
+			if !walk.ValidGlob(v) {
+				return fmt.Errorf("invalid glob %q", v)
 			}
 			c.globs = append(c.globs, v)
 		case "--hidden":

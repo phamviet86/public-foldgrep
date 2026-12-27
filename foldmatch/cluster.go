@@ -28,10 +28,16 @@ func isJamoTail(r rune) bool {
 	return r >= 0x1160 && r <= 0x11FF || r >= 0xD7B0 && r <= 0xD7FB
 }
 
+// ignorable is the set of code points a search ignores. They are transparent:
+// a mark behind them still belongs to the character in front of them. The nil
+// set is empty.
+type ignorable map[rune]bool
+
 // clusterEnd returns the end of the character that starts at p: one code point
-// and every mark after it. A byte that is not valid UTF-8 is a character of its
-// own. Marks after a line feed do not attach to the line feed.
-func clusterEnd(text []byte, p int) int {
+// and every mark after it, also behind ignored code points. Ignored code points
+// at the end are left out. A byte that is not valid UTF-8 is a character of its
+// own. Marks after a line feed or an invalid byte do not attach to it.
+func clusterEnd(text []byte, p int, skip ignorable) int {
 	b := text[p]
 	if b < utf8.RuneSelf {
 		p++
@@ -45,30 +51,57 @@ func clusterEnd(text []byte, p int) int {
 			return p
 		}
 	}
-	// 0xCC is the first UTF-8 byte of U+0300, the lowest mark.
-	for p < len(text) && text[p] >= 0xCC {
-		r, n := utf8.DecodeRune(text[p:])
-		if !isExtend(r) {
-			break
+	// 0xC2 is the first byte of the ignored code points, and 0xCC of the
+	// lowest mark.
+	for q := p; q < len(text) && text[q] >= 0xC2; {
+		r, n := utf8.DecodeRune(text[q:])
+		q += n
+		switch {
+		case skip[r]:
+		case isExtend(r):
+			p = q
+		default:
+			return p
 		}
-		p += n
 	}
 	return p
 }
 
-// markAt reports whether a mark starts at p and belongs to the character
-// before p, so that cutting the text at p would split a combining sequence.
-func markAt(text []byte, p int) bool {
-	if p <= 0 || p >= len(text) || text[p] < 0xCC || text[p-1] == '\n' {
+// attached reports whether a mark starts at p and belongs to a character
+// before p, so that cutting the text at p would split that character.
+func attached(text []byte, p int, skip ignorable) bool {
+	if p <= 0 || p >= len(text) || text[p] < 0xCC {
 		return false
 	}
 	r, _ := utf8.DecodeRune(text[p:])
-	if !isExtend(r) {
+	if !isExtend(r) || skip[r] {
 		return false
 	}
-	// A mark after a byte that is not UTF-8 has nothing to attach to.
-	q, n := utf8.DecodeLastRune(text[:p])
-	return q != utf8.RuneError || n != 1
+	for p > 0 {
+		r, n := utf8.DecodeLastRune(text[:p])
+		if r == '\n' || r == utf8.RuneError && n == 1 {
+			return false
+		}
+		if !skip[r] {
+			return true
+		}
+		p -= n
+	}
+	return false
+}
+
+// insideRune reports whether p lies between the bytes of one code point.
+func insideRune(text []byte, p int) bool {
+	if p >= len(text) || text[p]&0xC0 != 0x80 {
+		return false
+	}
+	for q := p - 1; q >= 0 && q > p-utf8.UTFMax; q-- {
+		if text[q]&0xC0 != 0x80 {
+			_, n := utf8.DecodeRune(text[q:])
+			return q+n > p
+		}
+	}
+	return false
 }
 
 func isWordRune(r rune) bool {
@@ -78,13 +111,15 @@ func isWordRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsNumber(r)
 }
 
-func wordBefore(text []byte, p int) bool {
+// wordBefore reports whether the character before p belongs to a word. Marks
+// and ignored code points do not decide; what stands before them does.
+func wordBefore(text []byte, p int, skip ignorable) bool {
 	for p > 0 {
 		r, n := utf8.DecodeLastRune(text[:p])
 		if r == utf8.RuneError && n == 1 {
 			return false
 		}
-		if !unicode.Is(unicode.M, r) {
+		if !unicode.Is(unicode.M, r) && !skip[r] {
 			return isWordRune(r)
 		}
 		p -= n
@@ -92,12 +127,18 @@ func wordBefore(text []byte, p int) bool {
 	return false
 }
 
-func wordAfter(text []byte, p int) bool {
-	if p >= len(text) {
-		return false
+func wordAfter(text []byte, p int, skip ignorable) bool {
+	for p < len(text) {
+		r, n := utf8.DecodeRune(text[p:])
+		if r == utf8.RuneError && n == 1 {
+			return false
+		}
+		if !skip[r] {
+			return isWordRune(r)
+		}
+		p += n
 	}
-	r, n := utf8.DecodeRune(text[p:])
-	return !(r == utf8.RuneError && n == 1) && isWordRune(r)
+	return false
 }
 
 // letterAt reports whether the character at p is a letter.

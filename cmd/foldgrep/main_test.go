@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -85,6 +87,9 @@ func TestOutput(t *testing.T) {
 		{"context between files", "-B1 " + nfc + " b.txt latin1", "", "b.txt:" + nfd + "\r\nb.txt:end without newline " + nfc + "\n--\nlatin1-caf\xe9\nlatin1:" + nfc + " \xff\n", 0},
 		{"count", "-c " + nfc + " a.txt b.txt c.txt", "", "a.txt:2\nb.txt:2\n", 0},
 		{"count of zero", "-c " + nfc + " c.txt", "", "0\n", 1},
+		{"count of zero with a name", "-c -H " + nfc + " c.txt", "", "c.txt:0\n", 1},
+		{"no zeros for several files", "-c --no-filename " + nfc + " c.txt a.txt c.txt", "", "2\n", 0},
+		{"count of zero, standard input", "-c x", "y\n", "0\n", 1},
 		{"files", "-l " + nfc + " a.txt b.txt c.txt", "", "a.txt\nb.txt\n", 0},
 		{"exact", "--exact " + nfd + " a.txt", "", nfd + " " + nfc + "\n", 0},
 		{"none", nfc + " c.txt", "", "", 1},
@@ -117,6 +122,10 @@ func TestSkippedFilesAndErrors(t *testing.T) {
 		{"binary file met while walking is skipped, UTF-16 is reported", nfc, "ok.txt:" + nfc + "\n", "UTF-16", 2},
 		{"missing file", nfc + " nope ok.txt", "ok.txt:" + nfc + "\n", "nope", 2},
 		{"quiet match wins over errors after it", "-q " + nfc + " ok.txt nope", "", "", 0},
+		{"quiet match wins over errors before it", "-q " + nfc + " nope ok.txt", "", "nope", 0},
+		{"malformed glob", "-g [a x .", "", "invalid glob", 2},
+		{"UTF-16 on request", "-a -c c d/utf16.txt", "1\n", "", 0},
+		{"no zeros for a folder", "-c --no-filename nowhere d", "", "UTF-16", 2},
 		{"no pattern", "", "", "no pattern", 2},
 		{"unknown flag", "--nope x", "", "unknown flag --nope", 2},
 		{"unknown short flag", "-inZ x", "", "unknown flag -Z", 2},
@@ -259,5 +268,65 @@ func TestAgainstOtherTools(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCarriageReturn(t *testing.T) {
+	out, _, status := call(t, t.TempDir(), "x\r\ny\r\n", "--json", "\r")
+	want := `{"type":"match","path":"(standard input)","line":1,"offset":0,"text":"x\r","matches":[{"start":1,"end":2,"column":2,"column_char":2,"text":"\r","level":"exact"}]}`
+	if first, _, _ := strings.Cut(out, "\n"); first != want || status != 0 {
+		t.Errorf("status %d\ngot  %s\nwant %s", status, first, want)
+	}
+}
+
+type brokenWriter struct{}
+
+func (brokenWriter) Write([]byte) (int, error) { return 0, errors.New("no space left") }
+
+func TestWriteErrors(t *testing.T) {
+	root := tree(t, map[string]string{"a.txt": strings.Repeat(nfc+"\n", 50000), "b.txt": nfc})
+	t.Chdir(root)
+	in, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	for _, args := range [][]string{{nfc}, {nfc, "b.txt"}, {"--rank", nfc}, {"--help"}, {"--version"}} {
+		var e bytes.Buffer
+		if status := run(args, in, brokenWriter{}, &e); status != 2 || !strings.Contains(e.String(), "no space left") {
+			t.Errorf("%q: status %d, stderr %q", args, status, e.String())
+		}
+	}
+}
+
+func TestUnusableIgnoreFile(t *testing.T) {
+	root := tree(t, map[string]string{"a.txt": nfc + "\n"})
+	if err := os.Symlink("rules", filepath.Join(root, ".gitignore")); err != nil {
+		t.Skip(err)
+	}
+	out, errs, status := call(t, root, "", nfc)
+	if out != "a.txt:"+nfc+"\n" || status != 0 || !strings.Contains(errs, "warning: ignore rules not used") {
+		t.Errorf("status %d, stdout %q, stderr %q", status, out, errs)
+	}
+}
+
+// TestLongLine guards against work that grows with the square of the number of
+// matches on a line. It compares two sizes, so that a busy machine does not
+// matter: 8 times the text must not take anything like 64 times as long.
+func TestLongLine(t *testing.T) {
+	for _, args := range [][]string{{"--exact", "--json", "ab"}, {"--json", "ab"}, {"--json", "--no-accent", "ab"}, {"-w", "ab"}, {"--color=always", "-i", "ab"}} {
+		var took [2]time.Duration
+		for i, n := range []int{20000, 160000} {
+			text := strings.Repeat("ab ", n)
+			start := time.Now()
+			out, _, status := call(t, t.TempDir(), text, args...)
+			took[i] = time.Since(start)
+			if status != 0 || len(out) < len(text) {
+				t.Errorf("%q: status %d, %d bytes", args, status, len(out))
+			}
+		}
+		if took[1] > 2*time.Second && took[1] > 30*took[0] {
+			t.Errorf("%q: %v for 20,000 matches, %v for 160,000", args, took[0], took[1])
+		}
 	}
 }

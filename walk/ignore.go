@@ -1,10 +1,14 @@
 package walk
 
 import (
+	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 )
 
@@ -16,10 +20,31 @@ type rule struct {
 	name    bool   // no slash in the pattern: compare with the last path element
 	literal string // set when the pattern has no wildcard
 	re      *regexp.Regexp
+
+	bytewise bool // match bytes, as Git does, and not characters
 }
 
-// parseRule reads one gitignore line. ok is false for blanks and comments.
-func parseRule(line, base string) (r rule, ok bool) {
+// widen turns every byte into a code point of its own. Git matches bytes: "?"
+// is one byte of "é", not the letter.
+func widen(s string) string {
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		ascii = ascii && s[i] < 0x80
+	}
+	if ascii {
+		return s
+	}
+	rs := make([]rune, len(s))
+	for i := range rs {
+		rs[i] = rune(s[i])
+	}
+	return string(rs)
+}
+
+// parseRule reads one gitignore line. bytewise selects Git's matching of bytes
+// instead of characters. ok is false for blanks, comments and patterns that can
+// match nothing.
+func parseRule(line, base string, bytewise bool) (r rule, ok bool) {
 	line = strings.TrimSuffix(line, "\r")
 	// Trailing spaces do not count unless a backslash protects them.
 	for strings.HasSuffix(line, " ") && !strings.HasSuffix(line, `\ `) {
@@ -29,6 +54,7 @@ func parseRule(line, base string) (r rule, ok bool) {
 		return r, false
 	}
 	r.base = base
+	r.bytewise = bytewise
 	if line[0] == '!' {
 		r.negate = true
 		line = line[1:]
@@ -46,79 +72,190 @@ func parseRule(line, base string) (r rule, ok bool) {
 		r.literal = line
 		return r, true
 	}
-	re, err := regexp.Compile(globRegexp(line))
+	if bytewise {
+		line = widen(line)
+	}
+	expr, ok := globRegexp(line)
+	if !ok {
+		return r, false
+	}
+	re, err := regexp.Compile(expr)
 	if err != nil {
-		return r, false // git ignores a pattern it cannot parse
+		return r, false
 	}
 	r.re = re
 	return r, true
 }
 
-// globRegexp translates a gitignore glob. "*" and "?" stop at "/", "**" as a
-// whole path element does not.
-func globRegexp(glob string) string {
+// globRegexp translates a gitignore glob. "*", "?" and "[...]" never match "/";
+// "**", or more stars, as a whole path element does. ok is false when the glob is malformed; it
+// then matches nothing, as in Git.
+func globRegexp(glob string) (expr string, ok bool) {
 	var sb strings.Builder
 	sb.WriteString(`(?s)\A`)
 	rs := []rune(glob)
 	for i := 0; i < len(rs); i++ {
 		c := rs[i]
-		rest := string(rs[i:])
 		atStart := i == 0 || rs[i-1] == '/'
+		stars := 0
+		for i+stars < len(rs) && rs[i+stars] == '*' {
+			stars++
+		}
 		switch {
-		case atStart && strings.HasPrefix(rest, "**/"):
+		case atStart && stars >= 2 && i+stars < len(rs) && rs[i+stars] == '/':
 			sb.WriteString(`(?:[^/]+/)*`)
-			i += 2
-		case atStart && rest == "**":
+			i += stars
+		case atStart && stars >= 2 && i+stars == len(rs):
 			sb.WriteString(`.+`)
-			i++
-		case c == '*':
-			for i+1 < len(rs) && rs[i+1] == '*' {
-				i++
-			}
+			i += stars - 1
+		case stars > 0:
 			sb.WriteString(`[^/]*`)
+			i += stars - 1
 		case c == '?':
 			sb.WriteString(`[^/]`)
-		case c == '\\' && i+1 < len(rs):
+		case c == '\\':
 			i++
+			if i == len(rs) {
+				return "", false
+			}
 			sb.WriteString(regexp.QuoteMeta(string(rs[i])))
 		case c == '[':
-			j := i + 1
-			if j < len(rs) && (rs[j] == '!' || rs[j] == '^') {
-				j++
-			}
-			if j < len(rs) && rs[j] == ']' {
-				j++
-			}
-			for j < len(rs) && rs[j] != ']' {
-				if rs[j] == '\\' || rs[j] == '[' && j+1 < len(rs) && rs[j+1] == ':' {
-					j++
-				}
-				j++
-			}
-			if j >= len(rs) {
-				sb.WriteString(`\[`)
-				continue
-			}
-			class := string(rs[i+1 : j])
-			sb.WriteByte('[')
-			if class[0] == '!' || class[0] == '^' {
-				sb.WriteString(`^/`)
-				class = class[1:]
-			}
-			if strings.HasPrefix(class, "]") {
-				sb.WriteString(`\]`)
-				class = class[1:]
+			class, end, ok := globClass(rs, i)
+			if !ok {
+				return "", false
 			}
 			sb.WriteString(class)
-			sb.WriteByte(']')
-			i = j
+			i = end
 		default:
 			sb.WriteString(regexp.QuoteMeta(string(c)))
 		}
 	}
 	sb.WriteString(`\z`)
-	return sb.String()
+	return sb.String(), true
 }
+
+// globClass translates the bracket expression at rs[i] and returns the index of
+// its closing bracket. It follows wildmatch.c in Git.
+func globClass(rs []rune, i int) (expr string, end int, ok bool) {
+	i++
+	negate := i < len(rs) && (rs[i] == '!' || rs[i] == '^')
+	if negate {
+		i++
+	}
+	var sb strings.Builder
+	add := func(lo, hi rune) {
+		// Leave out "/", which a class never matches.
+		if lo <= '/' && '/' <= hi && !negate {
+			if lo < '/' {
+				fmt.Fprintf(&sb, `\x{%x}-\x{%x}`, lo, '/'-1)
+			}
+			lo = '/' + 1
+		}
+		if lo <= hi {
+			fmt.Fprintf(&sb, `\x{%x}-\x{%x}`, lo, hi)
+		}
+	}
+	prev := rune(-1)
+	for first := true; ; first = false {
+		if i >= len(rs) {
+			return "", 0, false
+		}
+		c := rs[i]
+		if c == ']' && !first {
+			break
+		}
+		switch {
+		case c == '-' && prev >= 0 && i+1 < len(rs) && rs[i+1] != ']':
+			i++
+			if rs[i] == '\\' {
+				i++
+				if i >= len(rs) {
+					return "", 0, false
+				}
+			}
+			add(prev, rs[i])
+			prev = -1
+			i++
+			continue
+		case c == '[' && i+1 < len(rs) && rs[i+1] == ':':
+			j := i + 2
+			for j < len(rs) && rs[j] != ']' {
+				j++
+			}
+			if j >= len(rs) {
+				return "", 0, false
+			}
+			if j-1 >= i+2 && rs[j-1] == ':' {
+				in, known := posixClasses[string(rs[i+2:j-1])]
+				if !known {
+					return "", 0, false
+				}
+				for x := rune(0); x < 128; x++ {
+					if in(x) {
+						add(x, x)
+					}
+				}
+				prev = -1
+				i = j + 1
+				continue
+			}
+		case c == '\\':
+			i++
+			if i >= len(rs) {
+				return "", 0, false
+			}
+			c = rs[i]
+		}
+		add(c, c)
+		prev = c
+		i++
+	}
+	switch {
+	case negate:
+		return "[^/" + sb.String() + "]", i, true
+	case sb.Len() == 0:
+		return "", 0, false
+	}
+	return "[" + sb.String() + "]", i, true
+}
+
+func between(lo, hi rune) func(rune) bool {
+	return func(r rune) bool { return r >= lo && r <= hi }
+}
+
+func either(fs ...func(rune) bool) func(rune) bool {
+	return func(r rune) bool {
+		for _, f := range fs {
+			if f(r) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+var (
+	isUpper = between('A', 'Z')
+	isLower = between('a', 'z')
+	isDigit = between('0', '9')
+	isAlnum = either(isUpper, isLower, isDigit)
+	isGraph = between(33, 126)
+
+	posixClasses = map[string]func(rune) bool{
+		"alnum":  isAlnum,
+		"alpha":  either(isUpper, isLower),
+		"blank":  func(r rune) bool { return r == ' ' || r == '\t' },
+		"cntrl":  func(r rune) bool { return r < 32 || r == 127 },
+		"digit":  isDigit,
+		"graph":  isGraph,
+		"lower":  isLower,
+		"print":  between(32, 126),
+		"punct":  func(r rune) bool { return isGraph(r) && !isAlnum(r) },
+		"space":  either(between(9, 13), between(' ', ' ')),
+		"upper":  isUpper,
+		"xdigit": either(isDigit, between('a', 'f'), between('A', 'F')),
+	}
+)
 
 // match reports whether the rule covers rel, a path relative to the root.
 func (r *rule) match(rel string, dir bool) bool {
@@ -137,6 +274,9 @@ func (r *rule) match(rel string, dir bool) bool {
 	if r.re == nil {
 		return rel == r.literal
 	}
+	if r.bytewise {
+		rel = widen(rel)
+	}
 	return r.re.MatchString(rel)
 }
 
@@ -150,27 +290,56 @@ func ignored(rules []rule, rel string, dir bool) bool {
 	return false
 }
 
-func readRules(file, base string) []rule {
+// readRules reads an ignore file. A missing file is no error. A file that
+// exists and cannot be used is passed to warn, because then the search reads
+// files that the user expects to be ignored. Git does not follow a symbolic link
+// named .gitignore; inTree applies the same rule. Only regular files are opened,
+// because reading a named pipe could wait for ever.
+func readRules(file, base string, inTree bool, warn func(error)) []rule {
+	stat := os.Stat
+	if inTree {
+		stat = os.Lstat
+	}
+	st, err := stat(file)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil:
+		warn(fmt.Errorf("ignore rules not used: %w", err))
+		return nil
+	case st.IsDir():
+		return nil
+	case !st.Mode().IsRegular():
+		warn(fmt.Errorf("ignore rules not used: %s is not a regular file", file))
+		return nil
+	}
 	b, err := os.ReadFile(file)
 	if err != nil {
+		warn(fmt.Errorf("ignore rules not used: %w", err))
 		return nil
 	}
 	var out []rule
 	for _, line := range strings.Split(strings.TrimPrefix(string(b), "\ufeff"), "\n") {
-		if r, ok := parseRule(line, base); ok {
+		if r, ok := parseRule(line, base, true); ok {
 			out = append(out, r)
 		}
 	}
 	return out
 }
 
-// repoRules finds the Git work tree that holds dir. It returns the rules of
-// .git/info/exclude and of every .gitignore above dir, and the path of dir
-// relative to the top of the work tree. Outside a work tree both are empty.
-func repoRules(dir string) (rules []rule, prefix string) {
+// repo is what a walk needs to know about the Git work tree it is in.
+type repo struct {
+	rules   []rule // from info/exclude and every .gitignore above the folder
+	prefix  string // path of the folder in the work tree, "" at the top
+	compose bool   // Git composes file names before it compares them
+}
+
+// findRepo looks for the work tree that holds dir. Outside one, the result is
+// empty.
+func findRepo(dir string, warn func(error)) repo {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
-		return nil, ""
+		return repo{}
 	}
 	if real, err := filepath.EvalSymlinks(abs); err == nil {
 		abs = real
@@ -182,23 +351,85 @@ func repoRules(dir string) (rules []rule, prefix string) {
 		}
 		up := filepath.Dir(top)
 		if up == top {
-			return nil, ""
+			return repo{}
 		}
 		top = up
 	}
 	rel, err := filepath.Rel(top, abs)
 	if err != nil {
-		return nil, ""
+		return repo{}
 	}
-	prefix = filepath.ToSlash(rel)
-	rules = readRules(filepath.Join(top, ".git", "info", "exclude"), "")
-	if prefix == "." {
-		return rules, ""
+	var r repo
+	if git := gitDir(top); git != "" {
+		r.rules = readRules(filepath.Join(git, "info", "exclude"), "", false, warn)
+		r.compose = runtime.GOOS == "darwin" && precomposes(filepath.Join(git, "config"))
+	}
+	r.prefix = filepath.ToSlash(rel)
+	if r.prefix == "." {
+		r.prefix = ""
+		return r
 	}
 	base := ""
-	for _, part := range strings.Split(prefix, "/") {
-		rules = append(rules, readRules(filepath.Join(top, filepath.FromSlash(base), ".gitignore"), base)...)
+	for _, part := range strings.Split(r.prefix, "/") {
+		r.rules = append(r.rules, readRules(filepath.Join(top, filepath.FromSlash(base), ".gitignore"), base, true, warn)...)
 		base = path.Join(base, part)
 	}
-	return rules, prefix
+	return r
+}
+
+// gitDir returns the directory with the shared files of the repository. In a
+// linked work tree or a submodule .git is a file that names another directory.
+func gitDir(top string) string {
+	dir := filepath.Join(top, ".git")
+	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+		if err != nil || !st.Mode().IsRegular() {
+			return ""
+		}
+		b, err := os.ReadFile(dir)
+		to, ok := strings.CutPrefix(string(b), "gitdir: ")
+		if err != nil || !ok {
+			return ""
+		}
+		dir = within(top, to)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "commondir")); err == nil {
+		return within(dir, string(b))
+	}
+	return dir
+}
+
+func within(dir, to string) string {
+	to = filepath.FromSlash(strings.TrimRight(to, "\r\n"))
+	if filepath.IsAbs(to) {
+		return to
+	}
+	return filepath.Join(dir, to)
+}
+
+// precomposes reads core.precomposeunicode, which "git init" sets on macOS. Git
+// then reads decomposed file names as composed ones. It has no effect on other
+// systems.
+func precomposes(config string) bool {
+	b, err := os.ReadFile(config)
+	if err != nil {
+		return false
+	}
+	core, on := false, false
+	for _, line := range strings.Split(strings.ToLower(string(b)), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "[") {
+			core = strings.HasPrefix(line, "[core]")
+			continue
+		}
+		name, value, has := strings.Cut(line, "=")
+		if core && strings.TrimSpace(name) == "precomposeunicode" {
+			switch strings.TrimSpace(value) {
+			case "true", "yes", "on", "1":
+				on = true
+			default:
+				on = !has
+			}
+		}
+	}
+	return on
 }

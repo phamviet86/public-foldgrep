@@ -19,6 +19,7 @@ type result struct {
 	matched bool
 	chunks  []chunk
 	err     error
+	warning bool // err does not change the exit status
 }
 
 // chunk is output that --rank moves as a whole.
@@ -36,6 +37,7 @@ type searcher struct {
 	*config
 	m        *foldmatch.Matcher
 	showName bool
+	single   bool // the user named exactly one file, or standard input
 	colors   bool
 }
 
@@ -100,7 +102,8 @@ func (s *searcher) data(name string, data []byte) result {
 	}
 	text := data[skip:]
 	p := &printer{searcher: s, name: name, text: text, skip: skip}
-	x, ok := s.m.Next(text, 0)
+	sc := s.m.Scan(text)
+	x, ok := sc.Next(0)
 	r.matched = ok
 	if s.quiet || !ok && !s.count {
 		return r
@@ -108,7 +111,7 @@ func (s *searcher) data(name string, data []byte) result {
 	if s.files {
 		best := x.Level
 		for s.rank && best > foldmatch.Exact {
-			if x, ok = s.m.Next(text, x.End); !ok {
+			if x, ok = sc.Next(x.End); !ok {
 				break
 			}
 			best = min(best, x.Level)
@@ -142,13 +145,13 @@ func (s *searcher) data(name string, data []byte) result {
 		end := lineEnd(text, x.End)
 		lines++
 		if s.count {
-			x, ok = s.m.Next(text, end)
+			x, ok = sc.Next(end)
 			continue
 		}
 		ms = ms[:0]
 		for ok && x.Start < end {
 			ms = append(ms, x)
-			x, ok = s.m.Next(text, x.End)
+			x, ok = sc.Next(x.End)
 		}
 		contextAfter(start)
 		from := start
@@ -271,18 +274,22 @@ func (p *printer) line(no, s, e int, ms []foldmatch.Match) {
 	}
 	line := p.text[s:e]
 	if p.json {
-		line = bytes.TrimSuffix(bytes.TrimSuffix(line, []byte{'\n'}), []byte{'\r'})
+		// A carriage return stays: a search can match it, and offsets count it.
+		line = bytes.TrimSuffix(line, []byte{'\n'})
 		str, off := string(line), p.skip+s
 		r := jsonRecord{Type: "context", Line: no, Offset: &off, Text: &str}
 		if !utf8.Valid(line) {
 			r.TextBase64 = line
 		}
+		chars, at := 1, s
 		for _, x := range ms {
+			chars += utf8.RuneCount(p.text[at:x.Start])
+			at = x.Start
 			r.Type = "match"
 			jm := jsonMatch{
 				Start: p.skip + x.Start, End: p.skip + x.End,
 				Column:     x.Start - s + 1,
-				ColumnChar: utf8.RuneCount(p.text[s:x.Start]) + 1,
+				ColumnChar: chars,
 				Text:       string(p.text[x.Start:x.End]), Level: x.Level.String(),
 			}
 			if !utf8.ValidString(jm.Text) {
@@ -337,10 +344,10 @@ func (p *printer) fileName(level foldmatch.Level) {
 	p.flush(level)
 }
 
-// count prints the number of matching lines; a zero only when a single file was
-// asked for.
+// count prints the number of matching lines; a zero only when the user named a
+// single file.
 func (p *printer) count(n int) {
-	if n == 0 && p.showName {
+	if n == 0 && !p.single {
 		return
 	}
 	if p.json {
